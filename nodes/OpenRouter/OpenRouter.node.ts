@@ -23,27 +23,147 @@ export function extractImageUrls(input: any): string[] {
 		input = String(input);
 	}
 
-	// Remove brackets [], quotes '', "", and backticks ``
-	const cleaned = input.replace(/[\[\]"'\`]/g, ' ');
+	const trimmed = input.trim();
+	if (!trimmed) return [];
 
-	// Split by comma or newline
+	// 1. JSON array string: ["https://...", "https://..."]
+	if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+		try {
+			const parsed = JSON.parse(trimmed);
+			if (Array.isArray(parsed)) {
+				return extractImageUrls(parsed);
+			}
+		} catch {
+			// Fallback if JSON.parse fails (e.g. single-quoted array)
+		}
+	}
+
+	// 2. Data URL: never split on commas
+	if (trimmed.startsWith('data:')) {
+		return [trimmed];
+	}
+
+	// 3. Newline-separated URLs
+	if (/[\r\n]/.test(trimmed)) {
+		return trimmed
+			.split(/[\r\n]+/)
+			.map((line: string) => line.trim().replace(/^['"\[\]]+|['"\[\],]+$/g, '').trim())
+			.filter((u: string) => u.length > 0);
+	}
+
+	// 4. Single URL without whitespace (preserves query params, commas in signed URLs)
+	if (/^https?:\/\/\S+$/i.test(trimmed)) {
+		const clean = trimmed.replace(/^['"\[\]]+|['"\[\]]+$/g, '').trim();
+		return clean ? [clean] : [];
+	}
+
+	// 5. Fallback for space/comma separated URLs: extract http/https/data links
+	const urlRegex = /(https?:\/\/[^\s,"'<>\[\]]+|data:[^\s"'<>\[\]]+)/gi;
+	const matches = trimmed.match(urlRegex);
+	if (matches && matches.length > 0) {
+		return matches;
+	}
+
+	// 6. Generic fallback: remove brackets/quotes and split by comma or whitespace
+	const cleaned = trimmed.replace(/[\[\]"'`]/g, ' ');
 	return cleaned
 		.split(/[\r\n,]+/)
 		.map((u: string) => u.trim())
 		.filter((u: string) => u.length > 0);
 }
 
-export function buildMediaContent(binaryData: any, binaryDataBuffer: Buffer, fileName?: string): any {
-	const mimeType = (binaryData?.mimeType || '').toLowerCase();
-	const ext = (binaryData?.fileExtension || '').toLowerCase();
-	const base64Data = binaryDataBuffer.toString('base64');
+function resolveFileMime(mimeType: string, ext: string): string {
+	if (mimeType && mimeType !== 'application/octet-stream') {
+		return mimeType;
+	}
+	switch (ext) {
+		case 'pdf':
+			return 'application/pdf';
+		case 'txt':
+		case 'log':
+			return 'text/plain';
+		case 'csv':
+			return 'text/csv';
+		case 'md':
+		case 'markdown':
+			return 'text/markdown';
+		case 'json':
+			return 'application/json';
+		case 'xml':
+			return 'application/xml';
+		case 'yaml':
+		case 'yml':
+			return 'text/yaml';
+		case 'docx':
+			return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+		case 'xlsx':
+			return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+		case 'pptx':
+			return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+		case 'doc':
+			return 'application/msword';
+		case 'xls':
+			return 'application/vnd.ms-excel';
+		case 'ppt':
+			return 'application/vnd.ms-powerpoint';
+		default:
+			return mimeType || 'application/octet-stream';
+	}
+}
 
-	// 1. Audio files (audio/mpeg, audio/wav, audio/ogg, audio/mp4, audio/aac, audio/webm, etc.)
-	if (
-		mimeType.startsWith('audio/') ||
-		['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'weba'].includes(ext)
-	) {
-		const format = mimeType.includes('wav') || ext === 'wav' ? 'wav' : 'mp3';
+function resolveAudioFormat(mimeType: string, ext: string): string {
+	const supportedFormats = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'weba', 'opus', 'pcm'];
+	if (supportedFormats.includes(ext)) {
+		return ext;
+	}
+	if (mimeType.includes('wav')) return 'wav';
+	if (mimeType.includes('ogg')) return 'ogg';
+	if (mimeType.includes('m4a') || mimeType.includes('mp4')) return 'm4a';
+	if (mimeType.includes('aac')) return 'aac';
+	if (mimeType.includes('flac')) return 'flac';
+	if (mimeType.includes('webm')) return 'weba';
+	if (mimeType.includes('opus')) return 'opus';
+	return 'mp3';
+}
+
+export function buildMediaContent(
+	binaryData: any,
+	binaryDataBuffer: Buffer,
+	fileName?: string,
+	contentType: 'auto' | 'file' | 'image' | 'audio' | 'video' = 'auto',
+): any {
+	const mimeType = (binaryData?.mimeType || '').toLowerCase();
+	const ext = (binaryData?.fileExtension || '').toLowerCase() || (fileName ? fileName.split('.').pop()?.toLowerCase() : '') || '';
+	const base64Data = binaryDataBuffer.toString('base64');
+	const filename = fileName || binaryData?.fileName || 'document';
+
+	// Determine actual target type
+	let targetType = contentType;
+	if (targetType === 'auto') {
+		if (
+			mimeType.startsWith('audio/') ||
+			['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'weba', 'opus', 'pcm'].includes(ext)
+		) {
+			targetType = 'audio';
+		} else if (
+			mimeType.startsWith('video/') ||
+			['mp4', 'webm', 'mov', 'avi', 'mkv', 'flv', 'wmv'].includes(ext)
+		) {
+			targetType = 'video';
+		} else if (
+			mimeType.startsWith('image/') ||
+			['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'svg', 'tiff'].includes(ext)
+		) {
+			targetType = 'image';
+		} else {
+			// PDF, TXT, CSV, JSON, DOCX, XLSX, and all other documents/binaries
+			targetType = 'file';
+		}
+	}
+
+	// 1. Audio files -> input_audio schema
+	if (targetType === 'audio') {
+		const format = resolveAudioFormat(mimeType, ext);
 		return {
 			type: 'input_audio',
 			input_audio: {
@@ -53,51 +173,35 @@ export function buildMediaContent(binaryData: any, binaryDataBuffer: Buffer, fil
 		};
 	}
 
-	// 2. Text / Code / CSV / JSON files -> Inject directly as text content
-	if (
-		mimeType.startsWith('text/') ||
-		mimeType === 'application/json' ||
-		mimeType === 'text/csv' ||
-		['txt', 'csv', 'md', 'markdown', 'json', 'xml', 'log', 'yaml', 'yml'].includes(ext)
-	) {
-		const textContent = binaryDataBuffer.toString('utf-8');
-		const label = fileName ? `Document (${fileName})` : 'Document';
+	// 2. Video files -> video_url schema
+	if (targetType === 'video') {
+		const videoMime = mimeType.startsWith('video/') ? mimeType : (ext ? `video/${ext}` : 'video/mp4');
 		return {
-			type: 'text',
-			text: `\n--- Attached ${label} ---\n${textContent}\n--- End ${label} ---\n`,
-		};
-	}
-
-	// 3. PDF Documents -> Standard data URI
-	if (mimeType === 'application/pdf' || ext === 'pdf') {
-		return {
-			type: 'image_url',
-			image_url: {
-				url: `data:application/pdf;base64,${base64Data}`,
-			},
-		};
-	}
-
-	// 4. Video files -> data URI for multimodal video models (e.g. Gemini)
-	if (
-		mimeType.startsWith('video/') ||
-		['mp4', 'webm', 'mov', 'avi', 'mkv'].includes(ext)
-	) {
-		const videoMime = mimeType || (ext === 'webm' ? 'video/webm' : 'video/mp4');
-		return {
-			type: 'image_url',
-			image_url: {
+			type: 'video_url',
+			video_url: {
 				url: `data:${videoMime};base64,${base64Data}`,
 			},
 		};
 	}
 
-	// 5. Default: Image files (image/jpeg, image/png, image/webp, image/gif, etc.)
-	const imageMime = mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
+	// 3. Image files -> image_url schema
+	if (targetType === 'image') {
+		const imageMime = mimeType.startsWith('image/') ? mimeType : (ext ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : 'image/jpeg');
+		return {
+			type: 'image_url',
+			image_url: {
+				url: `data:${imageMime};base64,${base64Data}`,
+			},
+		};
+	}
+
+	// 4. File / Document (PDF, TXT, MD, CSV, JSON, DOCX, XLSX, etc.) -> file schema with raw bytes
+	const fileMime = resolveFileMime(mimeType, ext);
 	return {
-		type: 'image_url',
-		image_url: {
-			url: `data:${imageMime};base64,${base64Data}`,
+		type: 'file',
+		file: {
+			filename,
+			file_data: `data:${fileMime};base64,${base64Data}`,
 		},
 	};
 }
@@ -229,7 +333,7 @@ export class OpenRouter implements INodeType {
 				],
 			},
 			{
-				displayName: 'Prompt',
+				displayName: 'User Prompt',
 				name: 'prompt',
 				type: 'string',
 				default: '',
@@ -259,6 +363,45 @@ export class OpenRouter implements INodeType {
 				],
 				default: 'binary',
 				description: 'Choose where the media content comes from',
+				displayOptions: {
+					show: {
+						operation: ['analyze'],
+					},
+				},
+			},
+			{
+				displayName: 'Content Type',
+				name: 'contentType',
+				type: 'options',
+				options: [
+					{
+						name: 'Auto-Detect',
+						value: 'auto',
+						description: 'Automatically select File, Image, Audio, or Video based on MIME type or extension',
+					},
+					{
+						name: 'File / Document (PDF, TXT, DOCX, XLSX, etc.)',
+						value: 'file',
+						description: 'Package as document file part (preserves bytes and original content)',
+					},
+					{
+						name: 'Image (JPEG, PNG, WEBP, etc.)',
+						value: 'image',
+						description: 'Package as image_url part',
+					},
+					{
+						name: 'Audio (MP3, WAV, etc.)',
+						value: 'audio',
+						description: 'Package as input_audio part',
+					},
+					{
+						name: 'Video (MP4, WEBM, etc.)',
+						value: 'video',
+						description: 'Package as video_url part',
+					},
+				],
+				default: 'auto',
+				description: 'How to package the media/document content for OpenRouter',
 				displayOptions: {
 					show: {
 						operation: ['analyze'],
@@ -313,6 +456,31 @@ export class OpenRouter implements INodeType {
 				},
 			},
 			{
+				displayName: 'URL Delivery Mode',
+				name: 'urlDelivery',
+				type: 'options',
+				options: [
+					{
+						name: 'Direct URL',
+						value: 'direct',
+						description: 'Pass the URL directly in the payload',
+					},
+					{
+						name: 'Download & Send as Base64',
+						value: 'download',
+						description: 'Download the file/media from URL first and send as Base64 data',
+					},
+				],
+				default: 'direct',
+				description: 'How to deliver media from URLs to OpenRouter',
+				displayOptions: {
+					show: {
+						operation: ['analyze'],
+						mediaSource: ['urls', 'both'],
+					},
+				},
+			},
+			{
 				displayName: 'System Prompt',
 				name: 'systemPrompt',
 				type: 'string',
@@ -320,7 +488,7 @@ export class OpenRouter implements INodeType {
 				description: 'Optional system prompt to guide the model\'s behavior',
 				displayOptions: {
 					show: {
-						operation: ['message'],
+						operation: ['message', 'analyze'],
 					},
 				},
 			},
@@ -349,6 +517,14 @@ export class OpenRouter implements INodeType {
 						type: 'number',
 						default: 2048,
 						description: 'The maximum number of tokens to generate in the completion',
+					},
+					{
+						displayName: 'ScaleDown Entities (Extract)',
+						name: 'scaledownEntities',
+						type: 'string',
+						default: '',
+						placeholder: 'name, address, date, total_amount',
+						description: 'Comma-separated list of entities to extract when using scaledown/extract model',
 					},
 					{
 						displayName: 'Top P',
@@ -671,7 +847,7 @@ export class OpenRouter implements INodeType {
 					const systemPrompt = this.getNodeParameter('systemPrompt', i, '') as string;
 					
 					const messages: any[] = [];
-					if (systemPrompt) {
+					if (typeof systemPrompt === 'string' && systemPrompt.trim().length > 0) {
 						messages.push({ role: 'system', content: systemPrompt });
 					}
 					messages.push({ role: 'user', content: prompt });
@@ -702,7 +878,9 @@ export class OpenRouter implements INodeType {
 					});
 				} else if (operation === 'analyze') {
 					const prompt = this.getNodeParameter('prompt', i) as string;
+					const systemPrompt = this.getNodeParameter('systemPrompt', i, '') as string;
 					const mediaSource = this.getNodeParameter('mediaSource', i, 'binary') as string;
+					const contentType = this.getNodeParameter('contentType', i, 'auto') as 'auto' | 'file' | 'image' | 'audio' | 'video';
 					const content: any[] = [{ type: 'text', text: prompt }];
 
 					// Process Binary Data
@@ -715,7 +893,7 @@ export class OpenRouter implements INodeType {
 								for (const key of Object.keys(itemBinary)) {
 									const binaryData = itemBinary[key];
 									const binaryDataBuffer = await this.helpers.getBinaryDataBuffer(i, key);
-									content.push(buildMediaContent(binaryData, binaryDataBuffer, binaryData.fileName || key));
+									content.push(buildMediaContent(binaryData, binaryDataBuffer, binaryData.fileName || key, contentType));
 								}
 							}
 						} else {
@@ -724,7 +902,7 @@ export class OpenRouter implements INodeType {
 							for (const key of keys) {
 								const binaryData = this.helpers.assertBinaryData(i, key);
 								const binaryDataBuffer = await this.helpers.getBinaryDataBuffer(i, key);
-								content.push(buildMediaContent(binaryData, binaryDataBuffer, binaryData.fileName || key));
+								content.push(buildMediaContent(binaryData, binaryDataBuffer, binaryData.fileName || key, contentType));
 							}
 						}
 					}
@@ -733,32 +911,102 @@ export class OpenRouter implements INodeType {
 					if (mediaSource === 'urls' || mediaSource === 'both') {
 						const rawImageUrls = this.getNodeParameter('imageUrls', i, '') as any;
 						const urls = extractImageUrls(rawImageUrls);
+						const urlDelivery = this.getNodeParameter('urlDelivery', i, 'direct') as string;
+
 						for (const url of urls) {
-							// If URL clearly points to audio, convert to base64 input_audio since Chat Completions requires base64 for audio
-							if (/\.(mp3|wav|ogg|m4a|aac|flac)(\?.*)?$/i.test(url)) {
+							if (urlDelivery === 'download') {
 								try {
-									const audioBuffer = await this.helpers.request({
+									// helpers.request with encoding:null returns a Buffer in modern n8n.
+									// Avoid resolveWithFullResponse (not guaranteed by n8n's wrapper).
+									const rawResponse = await this.helpers.request({
 										method: 'GET',
 										url,
 										encoding: null,
+										json: false,
 									});
-									const format = /\.wav(\?.*)?$/i.test(url) ? 'wav' : 'mp3';
+									// Safely convert to Buffer regardless of what n8n returns
+									const buffer = Buffer.isBuffer(rawResponse)
+										? rawResponse
+										: Buffer.from(rawResponse as string, 'binary');
+									// Detect MIME from URL extension (no headers available without full response)
+									const urlPath = url.split('?')[0];
+									const urlFilename = urlPath.split('/').pop() || 'downloaded-file';
+									const urlExt = urlFilename.includes('.') ? urlFilename.split('.').pop()?.toLowerCase() : '';
+									const respMime = resolveFileMime('', urlExt || '');
+
+									content.push(
+										buildMediaContent(
+											{ mimeType: respMime, fileExtension: urlExt, fileName: urlFilename },
+											buffer,
+											urlFilename,
+											contentType,
+										),
+									);
+								} catch (err: any) {
+									throw new NodeOperationError(
+										this.getNode(),
+										`Failed to download media from URL "${url}": ${err.message}`,
+										{ itemIndex: i },
+									);
+								}
+							} else {
+								// Direct URL delivery
+								let targetType = contentType;
+								if (targetType === 'auto') {
+									if (/\.(mp3|wav|ogg|m4a|aac|flac|weba)(\?.*)?$/i.test(url)) {
+										targetType = 'audio';
+									} else if (/\.(mp4|webm|mov|avi|mkv|flv|wmv)(\?.*)?$/i.test(url)) {
+										targetType = 'video';
+									} else if (/\.(pdf|docx|xlsx|pptx|txt|csv|md|json)(\?.*)?$/i.test(url)) {
+										targetType = 'file';
+									} else {
+										targetType = 'image';
+									}
+								}
+
+								if (targetType === 'audio') {
+									try {
+										const audioBuffer = await this.helpers.request({
+											method: 'GET',
+											url,
+											encoding: null,
+										});
+										const format = /\.wav(\?.*)?$/i.test(url) ? 'wav' : 'mp3';
+										content.push({
+											type: 'input_audio',
+											input_audio: {
+												data: Buffer.from(audioBuffer).toString('base64'),
+												format,
+											},
+										});
+									} catch (err: any) {
+										throw new NodeOperationError(
+											this.getNode(),
+											`Failed to fetch audio from URL "${url}": ${err.message}`,
+											{ itemIndex: i },
+										);
+									}
+								} else if (targetType === 'video') {
 									content.push({
-										type: 'input_audio',
-										input_audio: {
-											data: audioBuffer.toString('base64'),
-											format,
+										type: 'video_url',
+										video_url: { url },
+									});
+								} else if (targetType === 'file') {
+									const filename = url.split('?')[0].split('/').pop() || 'document';
+									content.push({
+										type: 'file',
+										file: {
+											filename,
+											file_data: url,
 										},
 									});
-									continue;
-								} catch (_) {
-									// Fallback to image_url
+								} else {
+									content.push({
+										type: 'image_url',
+										image_url: { url },
+									});
 								}
 							}
-							content.push({
-								type: 'image_url',
-								image_url: { url },
-							});
 						}
 					}
 
@@ -770,14 +1018,21 @@ export class OpenRouter implements INodeType {
 						);
 					}
 
+					const messages: any[] = [];
+					if (typeof systemPrompt === 'string' && systemPrompt.trim().length > 0) {
+						messages.push({
+							role: 'system',
+							content: systemPrompt,
+						});
+					}
+					messages.push({
+						role: 'user',
+						content,
+					});
+
 					const body: any = {
 						model,
-						messages: [
-							{
-								role: 'user',
-								content,
-							},
-						],
+						messages,
 					};
 					if (options.temperature !== undefined) body.temperature = options.temperature;
 					if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;
@@ -786,6 +1041,16 @@ export class OpenRouter implements INodeType {
 					const routing = buildProviderRouting(options);
 					if (routing.provider) body.provider = routing.provider;
 					if (routing.service_tier) body.service_tier = routing.service_tier;
+
+					if (options.scaledownEntities && typeof options.scaledownEntities === 'string') {
+						const entities = options.scaledownEntities.split(',').map((s: string) => s.trim()).filter(Boolean);
+						if (entities.length > 0) {
+							body.provider = body.provider || {};
+							body.provider.options = body.provider.options || {};
+							body.provider.options.scaledown = body.provider.options.scaledown || {};
+							body.provider.options.scaledown.entities = entities;
+						}
+					}
 
 					const response = await this.helpers.request({
 						method: 'POST',

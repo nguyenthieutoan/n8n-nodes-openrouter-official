@@ -329,25 +329,45 @@ describe('OpenRouter Node', () => {
 				},
 			});
 
-			// Text / CSV
-			const textResult = buildMediaContent({ mimeType: 'text/csv' }, Buffer.from('col1,col2\nval1,val2'), 'data.csv');
-			expect(textResult.type).toEqual('text');
-			expect(textResult.text).toContain('col1,col2');
-
-			// PDF
-			const pdfResult = buildMediaContent({ mimeType: 'application/pdf' }, Buffer.from('pdf-data'));
-			expect(pdfResult).toEqual({
-				type: 'image_url',
-				image_url: {
-					url: `data:application/pdf;base64,${Buffer.from('pdf-data').toString('base64')}`,
+			// Text / CSV -> Packaged as File with raw Base64 bytes
+			const textBuffer = Buffer.from('col1,col2\nval1,val2');
+			const textResult = buildMediaContent({ mimeType: 'text/csv' }, textBuffer, 'data.csv');
+			expect(textResult).toEqual({
+				type: 'file',
+				file: {
+					filename: 'data.csv',
+					file_data: `data:text/csv;base64,${textBuffer.toString('base64')}`,
 				},
 			});
+			// Verify exact byte preservation on decode
+			const decodedText = Buffer.from(textResult.file.file_data.split(',')[1], 'base64');
+			expect(decodedText).toEqual(textBuffer);
 
-			// Video
+			// PDF -> Packaged as File with raw Base64 bytes
+			const pdfBuffer = Buffer.from('%PDF-1.4 mock content');
+			const pdfResult = buildMediaContent({ mimeType: 'application/pdf' }, pdfBuffer, 'document.pdf');
+			expect(pdfResult).toEqual({
+				type: 'file',
+				file: {
+					filename: 'document.pdf',
+					file_data: `data:application/pdf;base64,${pdfBuffer.toString('base64')}`,
+				},
+			});
+			const decodedPdf = Buffer.from(pdfResult.file.file_data.split(',')[1], 'base64');
+			expect(decodedPdf).toEqual(pdfBuffer);
+
+			// DOCX -> Packaged as File with standard Office MIME
+			const docxBuffer = Buffer.from('mock docx bytes');
+			const docxResult = buildMediaContent({ fileExtension: 'docx' }, docxBuffer, 'report.docx');
+			expect(docxResult.type).toBe('file');
+			expect(docxResult.file.filename).toBe('report.docx');
+			expect(docxResult.file.file_data).toContain('application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+
+			// Video -> video_url schema
 			const videoResult = buildMediaContent({ mimeType: 'video/mp4' }, Buffer.from('mp4-data'));
 			expect(videoResult).toEqual({
-				type: 'image_url',
-				image_url: {
+				type: 'video_url',
+				video_url: {
 					url: `data:video/mp4;base64,${Buffer.from('mp4-data').toString('base64')}`,
 				},
 			});
@@ -425,6 +445,67 @@ describe('OpenRouter Node', () => {
 			);
 		});
 	});
+
+	
+		it('should include system message in analyze operation when systemPrompt is provided', async () => {
+			const mockExecuteFunctions = createMockExecuteFunctions();
+			mockExecuteFunctions.getInputData.mockReturnValue([
+				{
+					json: {},
+					binary: {
+						doc: { data: 'a', mimeType: 'application/pdf', fileName: 'spec.pdf' } as any,
+					},
+				},
+			]);
+			mockExecuteFunctions.getNodeParameter.mockImplementation((paramName: string) => {
+				if (paramName === 'operation') return 'analyze';
+				if (paramName === 'prompt') return 'Please analyze this PDF document';
+				if (paramName === 'systemPrompt') return 'You are an expert auditor.';
+				if (paramName === 'model') return 'anthropic/claude-3.5-sonnet';
+				if (paramName === 'mediaSource') return 'binary';
+				if (paramName === 'contentType') return 'file';
+				if (paramName === 'allBinaries') return false;
+				if (paramName === 'binaryPropertyName') return 'doc';
+				return undefined;
+			});
+			(mockExecuteFunctions.helpers.assertBinaryData as any) = jest.fn().mockReturnValue({ mimeType: 'application/pdf', fileName: 'spec.pdf' });
+			(mockExecuteFunctions.helpers.getBinaryDataBuffer as any) = jest.fn().mockResolvedValue(Buffer.from('sample-pdf-bytes'));
+			(mockExecuteFunctions.helpers.request as jest.Mock).mockResolvedValue({
+				choices: [{ message: { content: 'Audit complete' } }],
+			});
+
+			const result = await node.execute.call(mockExecuteFunctions);
+			expect(result[0][0].json).toEqual({ choices: [{ message: { content: 'Audit complete' } }] });
+			expect(mockExecuteFunctions.helpers.request).toHaveBeenCalledWith(
+				expect.objectContaining({
+					body: expect.objectContaining({
+						model: 'anthropic/claude-3.5-sonnet',
+						messages: [
+							{ role: 'system', content: 'You are an expert auditor.' },
+							{
+								role: 'user',
+								content: [
+									{ type: 'text', text: 'Please analyze this PDF document' },
+									{
+										type: 'file',
+										file: {
+											filename: 'spec.pdf',
+											file_data: `data:application/pdf;base64,${Buffer.from('sample-pdf-bytes').toString('base64')}`,
+										},
+									},
+								],
+							},
+						],
+					}),
+				}),
+			);
+		});
+
+		it('should preserve presigned URLs with commas and query parameters in extractImageUrls', () => {
+			const { extractImageUrls } = require('../nodes/OpenRouter/OpenRouter.node');
+			const presignedUrl = 'https://s3.amazonaws.com/bucket/file.pdf?X-Amz-Signature=abc,123&token=xyz';
+			expect(extractImageUrls(presignedUrl)).toEqual([presignedUrl]);
+		});
 
 	describe('searchModels with output_modalities', () => {
 		it('should query output_modalities=text when operation is message', async () => {
