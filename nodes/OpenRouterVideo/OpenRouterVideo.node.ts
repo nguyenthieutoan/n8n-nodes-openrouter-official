@@ -335,12 +335,25 @@ export class OpenRouterVideo implements INodeType {
 						displayName: 'Provider Endpoint',
 						name: 'providerEndpoint',
 						type: 'options',
+						allowArbitraryValues: true,
 						typeOptions: {
 							loadOptionsMethod: 'getProviders',
 							loadOptionsDependsOn: ['model.value', 'model'],
 						},
 						default: '',
 						description: 'Select a specific provider endpoint for this video model, or leave on Default / Auto',
+					},
+					{
+						displayName: 'Fallback Providers',
+						name: 'fallbackProviders',
+						type: 'multiOptions',
+						allowArbitraryValues: true,
+						typeOptions: {
+							loadOptionsMethod: 'getFallbackProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: [],
+						description: 'Additional preferred provider endpoints for this video model in priority order',
 					},
 					{
 						displayName: 'Provider Endpoint Mode',
@@ -421,7 +434,10 @@ export class OpenRouterVideo implements INodeType {
 	methods = {
 		loadOptions: {
 			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				return loadOpenRouterModelEndpoints(this);
+				return loadOpenRouterModelEndpoints(this, true);
+			},
+			async getFallbackProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this, false);
 			},
 		},
 		listSearch: {
@@ -515,6 +531,7 @@ export class OpenRouterVideo implements INodeType {
 				const routing = buildOpenRouterProviderObject(
 					{
 						providerEndpoint: videoOptions.providerEndpoint,
+						fallbackProviders: videoOptions.fallbackProviders,
 						providerPinningMode: videoOptions.providerPinningMode,
 						customProviderOrder: videoOptions.customProviderOrder,
 						customProvidersOnly: videoOptions.customProvidersOnly,

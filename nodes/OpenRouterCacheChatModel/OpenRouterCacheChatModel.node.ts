@@ -28,6 +28,7 @@ interface CacheConfig {
 
 export interface ProviderRoutingConfig {
 	endpoint?: string;
+	fallback_providers?: string[];
 	pinning_mode?: 'prefer_order' | 'strict_only';
 	only?: string[];
 	order?: string[];
@@ -147,6 +148,16 @@ export function injectProviderRouting(
 		}
 	}
 
+	const fallbackList: string[] = Array.isArray(routing.fallback_providers)
+		? routing.fallback_providers.map((p) => (typeof p === 'string' ? p.trim() : '')).filter(Boolean)
+		: [];
+
+	for (const fb of fallbackList) {
+		if (!orderList.includes(fb)) {
+			orderList.push(fb);
+		}
+	}
+
 	if (Array.isArray(routing.order)) {
 		for (const o of routing.order) {
 			const clean = typeof o === 'string' ? o.trim() : '';
@@ -158,15 +169,28 @@ export function injectProviderRouting(
 
 	if (routing.endpoint && routing.endpoint.trim()) {
 		const ep = routing.endpoint.trim();
+		const hasExplicitFallbacks = fallbackList.length > 0;
 		const useStrictOnly =
 			routing.pinning_mode === 'strict_only' ||
-			(routing.pinning_mode === undefined &&
+			(!hasExplicitFallbacks &&
+				routing.pinning_mode === undefined &&
 				(routing.allow_fallbacks === false || onlyList.length > 0));
 
-		if (useStrictOnly) {
+		if (hasExplicitFallbacks) {
+			const idx = orderList.indexOf(ep);
+			if (idx !== -1) orderList.splice(idx, 1);
+			orderList.unshift(ep);
+			if (routing.pinning_mode === 'strict_only') {
+				for (const allowed of [ep, ...fallbackList]) {
+					if (!onlyList.includes(allowed)) onlyList.push(allowed);
+				}
+			}
+		} else if (useStrictOnly) {
 			if (!onlyList.includes(ep)) onlyList.unshift(ep);
 		} else {
-			if (!orderList.includes(ep)) orderList.unshift(ep);
+			const idx = orderList.indexOf(ep);
+			if (idx !== -1) orderList.splice(idx, 1);
+			orderList.unshift(ep);
 		}
 	}
 
@@ -385,6 +409,7 @@ export class OpenRouterCacheChatModel implements INodeType {
 				displayName: 'Model',
 				name: 'model',
 				type: 'options',
+				allowArbitraryValues: true,
 				description:
 					'The model which will generate the completion. <a href="https://openrouter.ai/docs/models">Learn more</a>.',
 				typeOptions: {
@@ -585,14 +610,15 @@ export class OpenRouterCacheChatModel implements INodeType {
 						name: 'fallbackModels',
 						type: 'string',
 						default: '',
-						placeholder: 'google/gemini-3-flash, openai/gpt-5-mini',
+						placeholder: 'google/gemini-2.5-flash, openai/gpt-4o-mini',
 						description:
-							'Comma- or newline-separated backup models tried automatically by OpenRouter if the primary model fails',
+							'Comma- or newline-separated backup OpenRouter model IDs (e.g. openai/gpt-4o-mini) tried automatically if the primary model fails. For backup providers of the same model, use Fallback Providers instead.',
 					},
 					{
 						displayName: 'Provider / Endpoint',
 						name: 'providerEndpoint',
 						type: 'options',
+						allowArbitraryValues: true,
 						typeOptions: {
 							loadOptionsMethod: 'getProviders',
 							loadOptionsDependsOn: ['model.value', 'model'],
@@ -600,6 +626,19 @@ export class OpenRouterCacheChatModel implements INodeType {
 						default: '',
 						description:
 							'Route requests to a specific provider endpoint for this model. <a href="https://openrouter.ai/docs/guides/routing/provider-selection">Learn more</a>.',
+					},
+					{
+						displayName: 'Fallback Providers',
+						name: 'fallbackProviders',
+						type: 'multiOptions',
+						allowArbitraryValues: true,
+						typeOptions: {
+							loadOptionsMethod: 'getFallbackProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: [],
+						description:
+							'Backup provider endpoints for the same model tried in order if the primary Provider / Endpoint fails or is rate-limited',
 					},
 					{
 						displayName: 'Provider Selection Behavior',
@@ -805,7 +844,10 @@ export class OpenRouterCacheChatModel implements INodeType {
 	methods = {
 		loadOptions: {
 			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				return loadOpenRouterModelEndpoints(this);
+				return loadOpenRouterModelEndpoints(this, true);
+			},
+			async getFallbackProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this, false);
 			},
 		},
 	};
@@ -830,6 +872,7 @@ export class OpenRouterCacheChatModel implements INodeType {
 			reasoningEffort?: string;
 			fallbackModels?: string;
 			providerEndpoint?: string;
+			fallbackProviders?: string[];
 			providerPinningMode?: 'prefer_order' | 'strict_only';
 			allowFallbacks?: boolean;
 			requireParameters?: boolean;
@@ -855,6 +898,10 @@ export class OpenRouterCacheChatModel implements INodeType {
 		const routingConfig: ProviderRoutingConfig = {};
 		if (options.providerEndpoint && options.providerEndpoint.trim()) {
 			routingConfig.endpoint = options.providerEndpoint.trim();
+		}
+		const fallbackProviders = parseCsvOrNewlineList(options.fallbackProviders);
+		if (fallbackProviders.length > 0) {
+			routingConfig.fallback_providers = fallbackProviders;
 		}
 		if (options.providerPinningMode) {
 			routingConfig.pinning_mode = options.providerPinningMode;

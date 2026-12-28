@@ -556,14 +556,53 @@ describe('injectProviderRouting', () => {
 		expect(capturedHeaders?.get('x-session-id')).toBe('sess-99');
 	});
 
-	it('should declare model.value in providerEndpoint loadOptionsDependsOn and remove 32768 maxTokens cap', () => {
+	it('should declare model.value in providerEndpoint loadOptionsDependsOn, set allowArbitraryValues, and remove 32768 maxTokens cap', () => {
 		const node = new OpenRouterCacheChatModel();
+		const modelProp = node.description.properties.find((p) => p.name === 'model') as any;
+		expect(modelProp?.allowArbitraryValues).toBe(true);
+
 		const optionsProp = node.description.properties.find((p) => p.name === 'options') as any;
 		const providerEp = optionsProp?.options?.find((o: any) => o.name === 'providerEndpoint');
 		expect(providerEp?.typeOptions?.loadOptionsDependsOn).toEqual(['model.value', 'model']);
+		expect(providerEp?.allowArbitraryValues).toBe(true);
+
+		const fallbackProviders = optionsProp?.options?.find((o: any) => o.name === 'fallbackProviders');
+		expect(fallbackProviders?.type).toBe('multiOptions');
+		expect(fallbackProviders?.allowArbitraryValues).toBe(true);
+		expect(fallbackProviders?.typeOptions?.loadOptionsDependsOn).toEqual(['model.value', 'model']);
 
 		const maxTokensProp = optionsProp?.options?.find((o: any) => o.name === 'maxTokens');
 		expect(maxTokensProp?.typeOptions?.maxValue).toBeUndefined();
+	});
+
+	it('should place primary endpoint before fallback_providers in provider.order and respect strict_only', () => {
+		const soft = injectProviderRouting(
+			{ model: 'deepseek/deepseek-v4.1-flash-1214', messages: [] },
+			{
+				endpoint: 'primalabs/mxfp4',
+				fallback_providers: ['together/spot', 'morph/fp8'],
+				allow_fallbacks: true,
+			},
+		);
+		expect(soft.provider).toEqual({
+			order: ['primalabs/mxfp4', 'together/spot', 'morph/fp8'],
+			allow_fallbacks: true,
+		});
+
+		const strict = injectProviderRouting(
+			{ model: 'deepseek/deepseek-v4.1-flash-1214', messages: [] },
+			{
+				endpoint: 'primalabs/mxfp4',
+				fallback_providers: ['together/spot', 'morph/fp8'],
+				pinning_mode: 'strict_only',
+				allow_fallbacks: false,
+			},
+		);
+		expect(strict.provider).toEqual({
+			only: ['primalabs/mxfp4', 'together/spot', 'morph/fp8'],
+			order: ['primalabs/mxfp4', 'together/spot', 'morph/fp8'],
+			allow_fallbacks: false,
+		});
 	});
 });
 

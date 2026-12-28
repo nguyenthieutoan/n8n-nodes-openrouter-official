@@ -538,14 +538,15 @@ export class OpenRouter implements INodeType {
 						name: 'fallbackModels',
 						type: 'string',
 						default: '',
-						placeholder: 'google/gemini-3-flash, openai/gpt-5-mini',
+						placeholder: 'google/gemini-2.5-flash, openai/gpt-4o-mini',
 						description:
-							'Comma- or newline-separated backup models tried automatically by OpenRouter if the primary model fails (rate limits, downtime, moderation, or context limits)',
+							'Comma- or newline-separated backup OpenRouter model IDs (e.g. openai/gpt-4o-mini) tried automatically if the primary model fails. For backup providers of the same model, use Fallback Providers instead.',
 					},
 					{
 						displayName: 'Provider / Endpoint',
 						name: 'providerEndpoint',
 						type: 'options',
+						allowArbitraryValues: true,
 						typeOptions: {
 							loadOptionsMethod: 'getProviders',
 							loadOptionsDependsOn: ['model.value', 'model'],
@@ -553,6 +554,19 @@ export class OpenRouter implements INodeType {
 						default: '',
 						description:
 							'Route requests to a specific provider endpoint for this model. <a href="https://openrouter.ai/docs/guides/routing/provider-selection">Learn more</a>.',
+					},
+					{
+						displayName: 'Fallback Providers',
+						name: 'fallbackProviders',
+						type: 'multiOptions',
+						allowArbitraryValues: true,
+						typeOptions: {
+							loadOptionsMethod: 'getFallbackProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: [],
+						description:
+							'Backup provider endpoints for the same model tried in order if the primary Provider / Endpoint fails or is rate-limited',
 					},
 					{
 						displayName: 'Provider Selection Behavior',
@@ -866,7 +880,10 @@ export class OpenRouter implements INodeType {
 		},
 		loadOptions: {
 			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				return loadOpenRouterModelEndpoints(this);
+				return loadOpenRouterModelEndpoints(this, true);
+			},
+			async getFallbackProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this, false);
 			},
 		},
 	};

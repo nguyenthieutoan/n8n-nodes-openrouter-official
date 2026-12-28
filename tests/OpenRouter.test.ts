@@ -653,13 +653,53 @@ describe('OpenRouter Node', () => {
 			expect(result[1].name).toContain('Google AI Studio (Flex)');
 		});
 
-		it('should configure loadOptionsDependsOn correctly for model and providerEndpoint', () => {
+		it('should configure loadOptionsDependsOn and allowArbitraryValues correctly for model, providerEndpoint, and fallbackProviders', () => {
 			const modelProp = node.description.properties.find((p) => p.name === 'model');
 			expect(modelProp?.typeOptions?.loadOptionsDependsOn).toContain('operation');
 
 			const optionsProp = node.description.properties.find((p) => p.name === 'options') as any;
 			const providerEp = optionsProp?.options?.find((o: any) => o.name === 'providerEndpoint');
 			expect(providerEp?.typeOptions?.loadOptionsDependsOn).toEqual(['model.value', 'model']);
+			expect(providerEp?.allowArbitraryValues).toBe(true);
+
+			const fallbackProviders = optionsProp?.options?.find((o: any) => o.name === 'fallbackProviders');
+			expect(fallbackProviders?.type).toBe('multiOptions');
+			expect(fallbackProviders?.allowArbitraryValues).toBe(true);
+			expect(fallbackProviders?.typeOptions?.loadOptionsDependsOn).toEqual(['model.value', 'model']);
+		});
+
+		it('should merge providerEndpoint and fallbackProviders into provider.order in order', () => {
+			const res = buildProviderRouting({
+				providerEndpoint: 'primalabs/mxfp4',
+				fallbackProviders: ['together/spot', 'morph/fp8'],
+				allowFallbacks: true,
+			});
+			expect(res.provider).toEqual({
+				order: ['primalabs/mxfp4', 'together/spot', 'morph/fp8'],
+			});
+		});
+
+		it('should omit empty default option in getFallbackProviders', async () => {
+			const fakeContext = {
+				getCredentials: jest.fn().mockResolvedValue({ apiKey: 'mock-key' }),
+				getCurrentNodeParameter: jest.fn().mockReturnValue('deepseek/deepseek-v4.1-flash-1214'),
+				getNodeParameter: jest.fn().mockReturnValue('deepseek/deepseek-v4.1-flash-1214'),
+				helpers: {
+					request: jest.fn().mockResolvedValue({
+						data: {
+							endpoints: [
+								{ tag: 'primalabs/mxfp4', provider_name: 'PrimaLabs' },
+								{ tag: 'together/spot', provider_name: 'Together' },
+							],
+						},
+					}),
+				},
+			} as any;
+
+			const res = await node.methods.loadOptions.getFallbackProviders.call(fakeContext);
+			expect(res).toHaveLength(2);
+			expect(res[0].value).toBe('primalabs/mxfp4');
+			expect(res[1].value).toBe('together/spot');
 		});
 
 		it('should use provider.order by default for providerEndpoint so fallbacks work, and provider.only when strict_only', () => {

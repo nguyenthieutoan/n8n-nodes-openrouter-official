@@ -13,6 +13,7 @@ export interface OpenRouterCredentials {
 
 export interface OpenRouterProviderOptionsInput {
 	providerEndpoint?: string;
+	fallbackProviders?: string[] | string;
 	providerPinningMode?: 'prefer_order' | 'strict_only';
 	customProviderOrder?: string;
 	customProvidersOnly?: string;
@@ -158,20 +159,39 @@ export function buildOpenRouterProviderObject(
 
 	const provider: Record<string, unknown> = {};
 	const onlyList = parseCsvOrNewlineList(options.customProvidersOnly);
-	const orderList = parseCsvOrNewlineList(options.customProviderOrder);
+	const fallbackProvidersList = parseCsvOrNewlineList(options.fallbackProviders);
+	const customOrderList = parseCsvOrNewlineList(options.customProviderOrder);
+	const orderList: string[] = [];
+	for (const p of [...fallbackProvidersList, ...customOrderList]) {
+		if (!orderList.includes(p)) orderList.push(p);
+	}
 	const ignoreList = parseCsvOrNewlineList(options.customProvidersIgnore);
 
 	if (options.providerEndpoint && typeof options.providerEndpoint === 'string' && options.providerEndpoint.trim()) {
 		const ep = options.providerEndpoint.trim();
+		const hasExplicitFallbacks = fallbackProvidersList.length > 0;
 		const useStrictOnly =
 			options.providerPinningMode === 'strict_only' ||
-			(options.providerPinningMode === undefined &&
+			(!hasExplicitFallbacks &&
+				options.providerPinningMode === undefined &&
 				(options.allowFallbacks === false || onlyList.length > 0));
 
-		if (useStrictOnly) {
+		if (hasExplicitFallbacks) {
+			// Primary endpoint goes first, followed by selected fallbackProviders in order
+			const idx = orderList.indexOf(ep);
+			if (idx !== -1) orderList.splice(idx, 1);
+			orderList.unshift(ep);
+			if (options.providerPinningMode === 'strict_only') {
+				for (const allowed of [ep, ...fallbackProvidersList]) {
+					if (!onlyList.includes(allowed)) onlyList.push(allowed);
+				}
+			}
+		} else if (useStrictOnly) {
 			if (!onlyList.includes(ep)) onlyList.unshift(ep);
 		} else {
-			if (!orderList.includes(ep)) orderList.unshift(ep);
+			const idx = orderList.indexOf(ep);
+			if (idx !== -1) orderList.splice(idx, 1);
+			orderList.unshift(ep);
 		}
 	}
 
@@ -233,6 +253,7 @@ export function buildOpenRouterProviderObject(
 
 export async function loadOpenRouterModelEndpoints(
 	context: ILoadOptionsFunctions,
+	includeDefaultOption = true,
 ): Promise<INodePropertyOptions[]> {
 	let credentials: OpenRouterCredentials | undefined;
 	try {
@@ -252,6 +273,7 @@ export async function loadOpenRouterModelEndpoints(
 	}
 
 	if (!model) {
+		if (!includeDefaultOption) return [];
 		return [
 			{
 				name: 'Default / Auto (Select a model above first)',
@@ -279,6 +301,7 @@ export async function loadOpenRouterModelEndpoints(
 
 		const endpoints = response?.data?.endpoints || [];
 		if (!Array.isArray(endpoints) || endpoints.length === 0) {
+			if (!includeDefaultOption) return [];
 			return [
 				{
 					name: 'Default / Auto (OpenRouter automatic routing)',
@@ -288,13 +311,15 @@ export async function loadOpenRouterModelEndpoints(
 			];
 		}
 
-		const options: INodePropertyOptions[] = [
-			{
-				name: 'Default / Auto (OpenRouter automatic routing)',
-				value: '',
-				description: 'Allow OpenRouter to select the best provider automatically',
-			},
-		];
+		const options: INodePropertyOptions[] = includeDefaultOption
+			? [
+					{
+						name: 'Default / Auto (OpenRouter automatic routing)',
+						value: '',
+						description: 'Allow OpenRouter to select the best provider automatically',
+					},
+				]
+			: [];
 
 		for (const ep of endpoints) {
 			const tag = ep.tag || '';
@@ -335,6 +360,7 @@ export async function loadOpenRouterModelEndpoints(
 
 		return options;
 	} catch {
+		if (!includeDefaultOption) return [];
 		return [
 			{
 				name: 'Default / Auto (OpenRouter automatic routing)',

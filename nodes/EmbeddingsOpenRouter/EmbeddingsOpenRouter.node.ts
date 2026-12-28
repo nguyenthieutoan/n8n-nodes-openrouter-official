@@ -191,6 +191,7 @@ export class EmbeddingsOpenRouter implements INodeType {
 						displayName: 'Provider Endpoint',
 						name: 'providerEndpoint',
 						type: 'options',
+						allowArbitraryValues: true,
 						typeOptions: {
 							loadOptionsMethod: 'getProviders',
 							loadOptionsDependsOn: ['model.value', 'model'],
@@ -198,6 +199,19 @@ export class EmbeddingsOpenRouter implements INodeType {
 						default: '',
 						description:
 							'Select a specific provider endpoint for this embedding model. Leave on Default / Auto for OpenRouter automatic routing and failover.',
+					},
+					{
+						displayName: 'Fallback Providers',
+						name: 'fallbackProviders',
+						type: 'multiOptions',
+						allowArbitraryValues: true,
+						typeOptions: {
+							loadOptionsMethod: 'getFallbackProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: [],
+						description:
+							'Backup provider endpoints for the same embedding model tried in order if the primary provider fails',
 					},
 					{
 						displayName: 'Provider Endpoint Mode',
@@ -306,7 +320,10 @@ export class EmbeddingsOpenRouter implements INodeType {
 	methods = {
 		loadOptions: {
 			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				return loadOpenRouterModelEndpoints(this);
+				return loadOpenRouterModelEndpoints(this, true);
+			},
+			async getFallbackProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this, false);
 			},
 		},
 		listSearch: {
