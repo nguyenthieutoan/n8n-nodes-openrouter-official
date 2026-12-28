@@ -322,5 +322,59 @@ describe('OpenRouterImage Node', () => {
 
 			await expect(node.execute.call(mockExecuteFunctions)).rejects.toThrow();
 		});
+
+		it('should pass provider routing, session_id, user, and newline-separated reference URLs', async () => {
+			const mockExecuteFunctions = createMockExecuteFunctions();
+
+			mockExecuteFunctions.getNodeParameter.mockImplementation((paramName: string) => {
+				if (paramName === 'model') return { mode: 'list', value: 'bytedance-seed/seedream-5-0-flash' };
+				if (paramName === 'prompt') return 'Minimalist logo';
+				if (paramName === 'mode') return 'imageToImage';
+				if (paramName === 'referenceSource') return 'urls';
+				if (paramName === 'referenceUrls') return 'https://example.com/a.png\nhttps://example.com/b.png';
+				if (paramName === 'options') {
+					return {
+						providerEndpoint: 'bytedance',
+						providerPinningMode: 'prefer_order',
+						providerSort: 'price',
+						zdr: true,
+						sessionId: 'img-sess-1',
+						user: 'user-42',
+						simplify: true,
+					};
+				}
+				return undefined;
+			});
+
+			(mockExecuteFunctions.helpers.request as jest.Mock).mockResolvedValue({
+				created: 1748372400,
+				data: [{ b64_json: Buffer.from('img').toString('base64'), media_type: 'image/png' }],
+			});
+
+			await node.execute.call(mockExecuteFunctions);
+
+			expect(mockExecuteFunctions.helpers.request).toHaveBeenCalledWith(
+				expect.objectContaining({
+					url: 'https://openrouter.ai/api/v1/images',
+					headers: expect.objectContaining({
+						'x-session-id': 'img-sess-1',
+						'X-OpenRouter-Title': 'TestApp',
+					}),
+					body: expect.objectContaining({
+						input_references: [
+							{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } },
+							{ type: 'image_url', image_url: { url: 'https://example.com/b.png' } },
+						],
+						provider: {
+							order: ['bytedance'],
+							sort: 'price',
+							zdr: true,
+						},
+						session_id: 'img-sess-1',
+						user: 'user-42',
+					}),
+				}),
+			);
+		});
 	});
 });

@@ -3,10 +3,20 @@ import {
 	ILoadOptionsFunctions,
 	INodeExecutionData,
 	INodeListSearchResult,
+	INodePropertyOptions,
 	INodeType,
 	INodeTypeDescription,
 	NodeApiError,
 } from 'n8n-workflow';
+import {
+	buildOpenRouterHeaders,
+	buildOpenRouterProviderObject,
+	extractModelId,
+	loadOpenRouterModelEndpoints,
+	normalizeOpenRouterBaseUrl,
+	sanitizeSessionId,
+	type OpenRouterCredentials,
+} from '../shared/openRouterHelpers';
 
 function sanitizeUrl(rawUrl: string): string {
 	return rawUrl
@@ -66,6 +76,9 @@ export class OpenRouterAudio implements INodeType {
 				type: 'resourceLocator',
 				default: { mode: 'list', value: '' },
 				required: true,
+				typeOptions: {
+					loadOptionsDependsOn: ['operation'],
+				},
 				description: 'Choose from the list of OpenRouter audio models, or specify a custom model ID',
 				modes: [
 					{
@@ -112,7 +125,7 @@ export class OpenRouterAudio implements INodeType {
 				default: 'alloy',
 				placeholder: 'alloy, echo, fable, onyx, nova, shimmer, en_paul_neutral',
 				description:
-					'Voice identifier supported by the model (e.g. OpenAI voices like alloy/echo, or provider-specific IDs)',
+					"Voice identifier supported by the model. Leave empty to use the provider's default voice or when using voice cloning / models that reject 'voice' (e.g. qwen-audio-3.1-tts-next).",
 				displayOptions: {
 					show: {
 						operation: ['textToSpeech'],
@@ -223,6 +236,17 @@ export class OpenRouterAudio implements INodeType {
 				},
 				options: [
 					{
+						displayName: 'Delivery Instructions',
+						name: 'instructions',
+						type: 'string',
+						typeOptions: {
+							rows: 2,
+						},
+						default: '',
+						placeholder: 'Speak in a warm, calm, and friendly tone.',
+						description: 'Optional delivery style instructions for models supporting speech instructions',
+					},
+					{
 						displayName: 'Output Binary Property',
 						name: 'outputBinaryPropertyName',
 						type: 'string',
@@ -237,6 +261,8 @@ export class OpenRouterAudio implements INodeType {
 							{ name: 'MP3 (MPEG Audio)', value: 'mp3' },
 							{ name: 'WAV (Waveform Audio)', value: 'wav' },
 							{ name: 'PCM (Raw Pulse-Code Modulation)', value: 'pcm' },
+							{ name: 'Opus (Ogg Opus)', value: 'opus' },
+							{ name: 'FLAC (Lossless Audio)', value: 'flac' },
 						],
 						default: 'mp3',
 						description: 'Audio output format returned by the synthesizer',
@@ -252,6 +278,103 @@ export class OpenRouterAudio implements INodeType {
 						},
 						default: 1.0,
 						description: 'Playback speed multiplier (e.g. 1.0 is standard speed, 1.25 is faster)',
+					},
+					{
+						displayName: 'Provider Endpoint',
+						name: 'providerEndpoint',
+						type: 'options',
+						typeOptions: {
+							loadOptionsMethod: 'getProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: '',
+						description: 'Select a specific provider endpoint for this TTS model, or leave on Default / Auto',
+					},
+					{
+						displayName: 'Provider Endpoint Mode',
+						name: 'providerPinningMode',
+						type: 'options',
+						options: [
+							{
+								name: 'Prefer First with Failover (provider.order)',
+								value: 'prefer_order',
+								description: 'Try the selected provider first and automatically fail over if unavailable',
+							},
+							{
+								name: 'Strict Lock Only (provider.only)',
+								value: 'strict_only',
+								description: 'Restrict execution strictly to the selected provider without falling back',
+							},
+						],
+						default: 'prefer_order',
+						description: "How 'providerEndpoint' should be enforced by OpenRouter routing",
+					},
+					{
+						displayName: 'Allow Provider Fallbacks',
+						name: 'allowFallbacks',
+						type: 'boolean',
+						default: true,
+						description:
+							'Whether to allow OpenRouter to automatically fall back to backup providers if the preferred provider fails',
+					},
+					{
+						displayName: 'Custom Provider Order',
+						name: 'customProviderOrder',
+						type: 'string',
+						default: '',
+						placeholder: 'elevenlabs, openai',
+						description: 'Comma-separated list of provider slugs to try in priority order',
+					},
+					{
+						displayName: 'Only Allow Providers',
+						name: 'customProvidersOnly',
+						type: 'string',
+						default: '',
+						placeholder: 'elevenlabs',
+						description: 'Comma-separated allowlist of provider slugs permitted to serve requests',
+					},
+					{
+						displayName: 'Ignore Providers',
+						name: 'customProvidersIgnore',
+						type: 'string',
+						default: '',
+						placeholder: 'provider-slug',
+						description: 'Comma-separated list of provider slugs to exclude from routing',
+					},
+					{
+						displayName: 'Data Collection Policy',
+						name: 'dataCollection',
+						type: 'options',
+						options: [
+							{ name: 'Default (Account Setting)', value: 'default' },
+							{ name: 'Allow', value: 'allow' },
+							{ name: 'Deny (No Training / Logging)', value: 'deny' },
+						],
+						default: 'default',
+						description: 'Control whether providers that retain or train on user data may serve requests',
+					},
+					{
+						displayName: 'Zero Data Retention (ZDR)',
+						name: 'zdr',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to restrict routing strictly to Zero Data Retention (ZDR) endpoints',
+					},
+					{
+						displayName: 'Session ID',
+						name: 'sessionId',
+						type: 'string',
+						default: '',
+						placeholder: 'voice-session-1',
+						description: 'Optional identifier (max 256 chars) for grouping related requests in OpenRouter observability',
+					},
+					{
+						displayName: 'End-User ID',
+						name: 'user',
+						type: 'string',
+						default: '',
+						placeholder: 'user-1234',
+						description: 'Optional stable identifier for your end-user forwarded to OpenRouter analytics',
 					},
 				],
 			},
@@ -366,6 +489,18 @@ export class OpenRouterAudio implements INodeType {
 						description: 'Transcription output detail format',
 					},
 					{
+						displayName: 'Context Prompt',
+						name: 'prompt',
+						type: 'string',
+						typeOptions: {
+							rows: 2,
+						},
+						default: '',
+						placeholder: 'Expected vocabulary: OpenRouter, n8n, GenStaff',
+						description:
+							'Optional context or domain vocabulary to guide transcription accuracy (supported by OpenAI, Azure, Groq, Together, Alibaba, AssemblyAI)',
+					},
+					{
 						displayName: 'Keyterms (Custom Vocabulary)',
 						name: 'keyterms',
 						type: 'string',
@@ -393,22 +528,135 @@ export class OpenRouterAudio implements INodeType {
 						default: true,
 						description: 'Whether to return a simplified version of the response instead of the raw data',
 					},
+					{
+						displayName: 'Provider Endpoint',
+						name: 'providerEndpoint',
+						type: 'options',
+						typeOptions: {
+							loadOptionsMethod: 'getProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: '',
+						description: 'Select a specific provider endpoint for this STT model, or leave on Default / Auto',
+					},
+					{
+						displayName: 'Provider Endpoint Mode',
+						name: 'providerPinningMode',
+						type: 'options',
+						options: [
+							{
+								name: 'Prefer First with Failover (provider.order)',
+								value: 'prefer_order',
+								description: 'Try the selected provider first and automatically fail over if unavailable',
+							},
+							{
+								name: 'Strict Lock Only (provider.only)',
+								value: 'strict_only',
+								description: 'Restrict execution strictly to the selected provider without falling back',
+							},
+						],
+						default: 'prefer_order',
+						description: "How 'providerEndpoint' should be enforced by OpenRouter routing",
+					},
+					{
+						displayName: 'Allow Provider Fallbacks',
+						name: 'allowFallbacks',
+						type: 'boolean',
+						default: true,
+						description:
+							'Whether to allow OpenRouter to automatically fall back to backup providers if the preferred provider fails',
+					},
+					{
+						displayName: 'Custom Provider Order',
+						name: 'customProviderOrder',
+						type: 'string',
+						default: '',
+						placeholder: 'groq, openai',
+						description: 'Comma-separated list of provider slugs to try in priority order',
+					},
+					{
+						displayName: 'Only Allow Providers',
+						name: 'customProvidersOnly',
+						type: 'string',
+						default: '',
+						placeholder: 'groq',
+						description: 'Comma-separated allowlist of provider slugs permitted to serve requests',
+					},
+					{
+						displayName: 'Ignore Providers',
+						name: 'customProvidersIgnore',
+						type: 'string',
+						default: '',
+						placeholder: 'provider-slug',
+						description: 'Comma-separated list of provider slugs to exclude from routing',
+					},
+					{
+						displayName: 'Data Collection Policy',
+						name: 'dataCollection',
+						type: 'options',
+						options: [
+							{ name: 'Default (Account Setting)', value: 'default' },
+							{ name: 'Allow', value: 'allow' },
+							{ name: 'Deny (No Training / Logging)', value: 'deny' },
+						],
+						default: 'default',
+						description: 'Control whether providers that retain or train on user data may serve requests',
+					},
+					{
+						displayName: 'Zero Data Retention (ZDR)',
+						name: 'zdr',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to restrict routing strictly to Zero Data Retention (ZDR) endpoints',
+					},
+					{
+						displayName: 'Session ID',
+						name: 'sessionId',
+						type: 'string',
+						default: '',
+						placeholder: 'transcription-session-1',
+						description: 'Optional identifier (max 256 chars) for grouping related requests in OpenRouter observability',
+					},
+					{
+						displayName: 'End-User ID',
+						name: 'user',
+						type: 'string',
+						default: '',
+						placeholder: 'user-1234',
+						description: 'Optional stable identifier for your end-user forwarded to OpenRouter analytics',
+					},
 				],
 			},
 		],
 	};
 
 	methods = {
+		loadOptions: {
+			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this);
+			},
+		},
 		listSearch: {
 			async searchModels(this: ILoadOptionsFunctions, filter?: string): Promise<INodeListSearchResult> {
 				try {
-					const credentials = await this.getCredentials('openRouterCommunityApi');
-					const operation = this.getNodeParameter('operation', undefined) as string;
+					const credentials = (await this.getCredentials('openRouterCommunityApi')) as Partial<OpenRouterCredentials>;
+					let operation = 'textToSpeech';
+					try {
+						const curr = this.getCurrentNodeParameter('operation') as string;
+						if (curr) operation = curr;
+					} catch {}
+					if (operation === 'textToSpeech') {
+						try {
+							const param = this.getNodeParameter('operation', undefined) as string;
+							if (param) operation = param;
+						} catch {}
+					}
 					const modality = operation === 'speechToText' ? 'transcription' : 'speech';
+					const baseUrl = normalizeOpenRouterBaseUrl(credentials?.baseUrl);
 
 					const response = await this.helpers.request({
 						method: 'GET',
-						url: `https://openrouter.ai/api/v1/models?output_modalities=${modality}`,
+						url: `${baseUrl}/models?output_modalities=${modality}`,
 						headers: {
 							Authorization: `Bearer ${credentials.apiKey}`,
 						},
@@ -441,33 +689,20 @@ export class OpenRouterAudio implements INodeType {
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
 		const returnData: INodeExecutionData[] = [];
-		const credentials = await this.getCredentials<{ apiKey: string; siteUrl?: string; appName?: string }>(
-			'openRouterCommunityApi',
-		);
-
-		const defaultHeaders = {
-			Authorization: `Bearer ${credentials.apiKey}`,
-			'HTTP-Referer': credentials.siteUrl || 'https://n8n.io',
-			'X-Title': credentials.appName || 'n8n OpenRouter Audio Studio',
-			'Content-Type': 'application/json',
-		};
-
+		const credentials = await this.getCredentials<OpenRouterCredentials>('openRouterCommunityApi');
+		const baseUrl = normalizeOpenRouterBaseUrl(credentials.baseUrl);
 		const operation = this.getNodeParameter('operation', 0) as string;
 
 		for (let i = 0; i < items.length; i++) {
 			try {
-				let model = this.getNodeParameter('model', i) as any;
-				if (model && typeof model === 'object' && model.value) {
-					model = model.value;
-				}
-				model = model as string;
+				const model = extractModelId(this.getNodeParameter('model', i));
 
 				// ----------------------------------------
 				// Operation: Text to Speech (TTS)
 				// ----------------------------------------
 				if (operation === 'textToSpeech') {
 					const text = this.getNodeParameter('text', i) as string;
-					const voice = this.getNodeParameter('voice', i, 'alloy') as string;
+					const voice = (this.getNodeParameter('voice', i, 'alloy') as string) || '';
 					const ttsOptions = (this.getNodeParameter('ttsOptions', i, {}) as any) || {};
 					const speed = ttsOptions.speed !== undefined ? ttsOptions.speed : 1.0;
 					const responseFormat = ttsOptions.responseFormat || 'mp3';
@@ -476,10 +711,34 @@ export class OpenRouterAudio implements INodeType {
 					const body: any = {
 						model,
 						input: text,
-						voice,
 						speed,
 						response_format: responseFormat,
 					};
+
+					if (voice.trim()) {
+						body.voice = voice.trim();
+					}
+
+					if (ttsOptions.instructions && typeof ttsOptions.instructions === 'string' && ttsOptions.instructions.trim()) {
+						body.instructions = ttsOptions.instructions.trim();
+					}
+
+					const routing = buildOpenRouterProviderObject(ttsOptions, {
+						supportsSort: false,
+						supportsServiceTier: false,
+						supportsMaxPrice: false,
+					});
+					if (routing.provider) {
+						body.provider = routing.provider;
+					}
+
+					const sessionId = sanitizeSessionId(ttsOptions.sessionId, credentials.defaultSessionId);
+					if (sessionId) {
+						body.session_id = sessionId;
+					}
+					if (ttsOptions.user && typeof ttsOptions.user === 'string' && ttsOptions.user.trim()) {
+						body.user = ttsOptions.user.trim();
+					}
 
 					// Voice Cloning / Input References
 					const enableVoiceCloning = this.getNodeParameter('enableVoiceCloning', i, false) as boolean;
@@ -493,7 +752,7 @@ export class OpenRouterAudio implements INodeType {
 							const binaryBuffer = await this.helpers.getBinaryDataBuffer(i, cloneBinaryProp);
 							const mimeType = binaryData.mimeType || 'audio/wav';
 							const base64 = binaryBuffer.toString('base64');
-							// OpenAI TTS spec: raw base64 + explicit format field (NOT data URI)
+							// OpenRouter TTS spec: raw base64 + explicit format field
 							const audioFormat = (mimeType.includes('wav') || binaryData.fileExtension === 'wav') ? 'wav' : 'mp3';
 							references.push({
 								type: 'input_audio',
@@ -508,10 +767,11 @@ export class OpenRouterAudio implements INodeType {
 							const rawUrl = this.getNodeParameter('cloneAudioUrl', i, '') as string;
 							const cleanUrl = sanitizeUrl(rawUrl);
 							if (cleanUrl) {
+								// OpenRouter TTS spec: remote reference audio uses `input_audio.url`
 								references.push({
 									type: 'input_audio',
 									input_audio: {
-										data: cleanUrl,
+										url: cleanUrl,
 									},
 								});
 							}
@@ -530,11 +790,17 @@ export class OpenRouterAudio implements INodeType {
 						}
 					}
 
+					const requestHeaders = buildOpenRouterHeaders(credentials, {
+						defaultTitle: 'n8n OpenRouter Audio Studio',
+						sessionId,
+						contentTypeJson: true,
+					});
+
 					// Request raw audio buffer
 					const audioBuffer = (await this.helpers.request({
 						method: 'POST',
-						url: 'https://openrouter.ai/api/v1/audio/speech',
-						headers: defaultHeaders,
+						url: `${baseUrl}/audio/speech`,
+						headers: requestHeaders,
 						body,
 						encoding: null,
 					})) as Buffer;
@@ -547,6 +813,12 @@ export class OpenRouterAudio implements INodeType {
 					} else if (responseFormat === 'pcm') {
 						mimeType = 'application/octet-stream';
 						ext = 'pcm';
+					} else if (responseFormat === 'opus') {
+						mimeType = 'audio/ogg';
+						ext = 'opus';
+					} else if (responseFormat === 'flac') {
+						mimeType = 'audio/flac';
+						ext = 'flac';
 					}
 
 					const fileName = `speech_${i}.${ext}`;
@@ -556,7 +828,7 @@ export class OpenRouterAudio implements INodeType {
 						json: {
 							text,
 							model,
-							voice,
+							voice: voice.trim() || undefined,
 							speed,
 							format: responseFormat,
 							hasVoiceCloning: enableVoiceCloning,
@@ -601,6 +873,10 @@ export class OpenRouterAudio implements INodeType {
 						body.language = sttOptions.language.trim();
 					}
 
+					if (sttOptions.prompt && typeof sttOptions.prompt === 'string' && sttOptions.prompt.trim()) {
+						body.prompt = sttOptions.prompt.trim();
+					}
+
 					if (sttOptions.diarize) {
 						body.diarize = true;
 						body.response_format = 'verbose_json';
@@ -623,10 +899,33 @@ export class OpenRouterAudio implements INodeType {
 						body.temperature = sttOptions.temperature;
 					}
 
+					const routing = buildOpenRouterProviderObject(sttOptions, {
+						supportsSort: false,
+						supportsServiceTier: false,
+						supportsMaxPrice: false,
+					});
+					if (routing.provider) {
+						body.provider = routing.provider;
+					}
+
+					const sessionId = sanitizeSessionId(sttOptions.sessionId, credentials.defaultSessionId);
+					if (sessionId) {
+						body.session_id = sessionId;
+					}
+					if (sttOptions.user && typeof sttOptions.user === 'string' && sttOptions.user.trim()) {
+						body.user = sttOptions.user.trim();
+					}
+
+					const requestHeaders = buildOpenRouterHeaders(credentials, {
+						defaultTitle: 'n8n OpenRouter Audio Studio',
+						sessionId,
+						contentTypeJson: true,
+					});
+
 					const response = await this.helpers.request({
 						method: 'POST',
-						url: 'https://openrouter.ai/api/v1/audio/transcriptions',
-						headers: defaultHeaders,
+						url: `${baseUrl}/audio/transcriptions`,
+						headers: requestHeaders,
 						body,
 						json: true,
 					});

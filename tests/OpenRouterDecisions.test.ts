@@ -141,7 +141,7 @@ describe('OpenRouterDecisions Node', () => {
 		expect(mockExec.helpers.request).toHaveBeenCalledWith(
 			expect.objectContaining({
 				method: 'POST',
-				url: 'https://openrouter.ai/api/alpha/decisions',
+				url: 'https://openrouter.ai/api/v1/decisions',
 				body: {
 					model: 'typesafe/jev-1.13',
 					state: { ticket: 'Checkout blank screen', tier: 'enterprise' },
@@ -515,6 +515,70 @@ describe('OpenRouterDecisions Node', () => {
 			expect.objectContaining({
 				body: expect.objectContaining({
 					model: 'liquid/d1',
+				}),
+			}),
+		);
+	});
+
+	it('should fail closed on refusal answers and support v1 extract_* answers + provider routing', async () => {
+		const mockExec = createMockExecuteFunctions();
+		mockExec.getCredentials.mockResolvedValue({
+			apiKey: 'mock-openrouter-key',
+			baseUrl: 'https://us.openrouter.ai/api/v1',
+			siteUrl: 'https://testapp.com',
+			appName: 'TestApp',
+		});
+
+		mockExec.getNodeParameter.mockImplementation((paramName: string) => {
+			if (paramName === 'model') return { mode: 'list', value: 'typesafe/jev-1.14' };
+			if (paramName === 'stateMode') return 'currentItem';
+			if (paramName === 'questionMode') return 'json';
+			if (paramName === 'questionsJson') {
+				return {
+					restricted: { type: 'noul', instructions: 'Sensitive policy check' },
+					extracted_tier: { type: 'extract_text', instructions: 'Extract customer tier' },
+				};
+			}
+			if (paramName === 'options') {
+				return {
+					simplify: true,
+					flagAmbiguity: true,
+					customProviderOrder: 'typesafe, liquid',
+					zdr: true,
+					user: 'user-77',
+				};
+			}
+			return undefined;
+		});
+
+		(mockExec.helpers.request as jest.Mock).mockResolvedValue({
+			id: 'gen-dec-refusal',
+			model: 'typesafe/jev-1.14',
+			answers: {
+				restricted: { type: 'refusal', reason: 'Content policy refusal' },
+				extracted_tier: { type: 'extract_text', value: 'enterprise', confidence: 0.95 },
+			},
+		});
+
+		const result = await node.execute.call(mockExec);
+		const outJson = result[0][0].json as Record<string, any>;
+
+		expect(outJson.decision.restricted).toBeNull();
+		expect(outJson.decision.extracted_tier).toBe('enterprise');
+		expect(outJson.confidence.restricted).toBe(0);
+		expect(outJson.hasRefusal).toBe(true);
+		expect(outJson.refusals.restricted).toBe('Content policy refusal');
+		expect(outJson.isAmbiguous).toBe(true);
+
+		expect(mockExec.helpers.request).toHaveBeenCalledWith(
+			expect.objectContaining({
+				url: 'https://us.openrouter.ai/api/v1/decisions',
+				body: expect.objectContaining({
+					user: 'user-77',
+					provider: {
+						order: ['typesafe', 'liquid'],
+						zdr: true,
+					},
 				}),
 			}),
 		);

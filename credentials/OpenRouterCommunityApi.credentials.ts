@@ -20,6 +20,15 @@ export class OpenRouterCommunityApi implements ICredentialType {
 			description: 'The API Key to connect to OpenRouter',
 		},
 		{
+			displayName: 'Base URL (Optional)',
+			name: 'baseUrl',
+			type: 'string',
+			default: 'https://openrouter.ai/api/v1',
+			placeholder: 'https://openrouter.ai/api/v1',
+			description:
+				'OpenRouter API base URL. Use https://eu.openrouter.ai/api/v1 or https://us.openrouter.ai/api/v1 for Business/Enterprise in-region routing.',
+		},
+		{
 			displayName: 'Site URL (Optional)',
 			name: 'siteUrl',
 			type: 'string',
@@ -32,7 +41,15 @@ export class OpenRouterCommunityApi implements ICredentialType {
 			type: 'string',
 			default: '',
 			description: 'A name for your site, for OpenRouter rankings',
-		}
+		},
+		{
+			displayName: 'Default Session ID (Optional)',
+			name: 'defaultSessionId',
+			type: 'string',
+			default: '',
+			description:
+				'Optional default x-session-id for sticky prompt caching and cross-modality session grouping (max 256 chars)',
+		},
 	];
 
 	authenticate: IAuthenticateGeneric = {
@@ -42,13 +59,14 @@ export class OpenRouterCommunityApi implements ICredentialType {
 				Authorization: '={{"Bearer " + $credentials.apiKey}}',
 				'HTTP-Referer': '={{$credentials.siteUrl || "https://n8n.io"}}',
 				'X-Title': '={{$credentials.appName || "n8n OpenRouter Community"}}',
+				'X-OpenRouter-Title': '={{$credentials.appName || "n8n OpenRouter Community"}}',
 			},
 		},
 	};
 
 	test: ICredentialTestRequest = {
 		request: {
-			baseURL: 'https://openrouter.ai/api/v1',
+			baseURL: '={{($credentials.baseUrl || "https://openrouter.ai/api/v1").replace(/\\/+$/, "")}}',
 			url: '/auth/key',
 			headers: {
 				Authorization: '={{"Bearer " + $credentials.apiKey}}',

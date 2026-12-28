@@ -82,4 +82,51 @@ describe('EmbeddingsOpenRouter Node', () => {
 		expect(result.results.length).toBeGreaterThan(0);
 		expect(result.results.some((m: any) => m.value === 'openai/text-embedding-3-small')).toBe(true);
 	});
+
+	it('should expose provider routing, dimensions, and model.value dependency on providerEndpoint', () => {
+		const optionsProp = node.description.properties.find((p) => p.name === 'options') as any;
+		expect(optionsProp).toBeDefined();
+		const optionNames = optionsProp.options.map((o: any) => o.name);
+		expect(optionNames).toContain('dimensions');
+		expect(optionNames).toContain('inputType');
+		expect(optionNames).toContain('allowFallbacks');
+		expect(optionNames).toContain('zdr');
+		expect(optionNames).toContain('sessionId');
+
+		const providerEp = optionsProp.options.find((o: any) => o.name === 'providerEndpoint');
+		expect(providerEp?.typeOptions?.loadOptionsDependsOn).toEqual(['model.value', 'model']);
+	});
+
+	it('should load provider endpoints using custom regional baseUrl', async () => {
+		const mockContext = {
+			getCredentials: jest.fn().mockResolvedValue({
+				apiKey: 'mock-key',
+				baseUrl: 'https://eu.openrouter.ai/api/v1/',
+			}),
+			getCurrentNodeParameter: jest.fn().mockReturnValue({ mode: 'list', value: 'openai/text-embedding-3-small' }),
+			getNodeParameter: jest.fn().mockReturnValue({ mode: 'list', value: 'openai/text-embedding-3-small' }),
+			helpers: {
+				request: jest.fn().mockResolvedValue({
+					data: {
+						endpoints: [
+							{
+								tag: 'openai',
+								provider_name: 'OpenAI',
+								pricing: { prompt: '0.00000002', completion: '0' },
+							},
+						],
+					},
+				}),
+			},
+		} as any;
+
+		const providers = await node.methods.loadOptions.getProviders.call(mockContext);
+		expect(mockContext.helpers.request).toHaveBeenCalledWith(
+			expect.objectContaining({
+				url: 'https://eu.openrouter.ai/api/v1/models/openai/text-embedding-3-small/endpoints',
+			}),
+		);
+		expect(providers).toHaveLength(2);
+		expect(providers[1].value).toBe('openai');
+	});
 });

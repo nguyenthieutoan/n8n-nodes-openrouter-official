@@ -4,138 +4,57 @@ import {
 	type INodeTypeDescription,
 	type ISupplyDataFunctions,
 	type ILoadOptionsFunctions,
+	type INodePropertyOptions,
 	type SupplyData,
 	type INodeListSearchResult,
 } from 'n8n-workflow';
-import type { OpenAIEmbeddings as OpenAIEmbeddingsType } from '@langchain/openai';
-import * as path from 'path';
+import {
+	buildOpenRouterProviderObject,
+	extractModelId,
+	getAiUtilities as getSharedAiUtilities,
+	loadOpenRouterModelEndpoints,
+	normalizeOpenRouterBaseUrl,
+	requireN8nDependency,
+	sanitizeSessionId,
+	type OpenRouterCredentials,
+	type OpenRouterProviderOptionsInput,
+} from '../shared/openRouterHelpers';
 
-export function requireN8nDependency(dependencyName: string): any {
-	// 1. Try standard require first
-	try {
-		return require(dependencyName);
-	} catch (_) {}
-
-	const tryRequire = (targetPath: string) => {
-		try {
-			return require(targetPath);
-		} catch (_) {
-			return null;
-		}
-	};
-
-	// 2. Collect candidate base directories
-	const candidateDirs: string[] = [];
-
-	// Climb up from __dirname
-	let currentDir = __dirname;
-	while (currentDir) {
-		candidateDirs.push(currentDir);
-		const parent = path.dirname(currentDir);
-		if (parent === currentDir) break;
-		currentDir = parent;
-	}
-
-	// Climb up from process.cwd()
-	try {
-		if (process.cwd()) {
-			let cwdDir = process.cwd();
-			while (cwdDir) {
-				candidateDirs.push(cwdDir);
-				const parent = path.dirname(cwdDir);
-				if (parent === cwdDir) break;
-				cwdDir = parent;
-			}
-		}
-	} catch (_) {}
-
-	// Climb up from require.main.filename
-	if (require.main && require.main.filename) {
-		try {
-			let mainDir = path.dirname(require.main.filename);
-			while (mainDir) {
-				candidateDirs.push(mainDir);
-				const parent = path.dirname(mainDir);
-				if (parent === mainDir) break;
-				mainDir = parent;
-			}
-		} catch (_) {}
-	}
-
-	// Standard Docker / Global n8n paths
-	const globalPaths = [
-		'/home/node',
-		'/data',
-		'/usr/local/lib/node_modules/n8n',
-		'/usr/local/lib/node_modules',
-		'/usr/lib/node_modules',
-		'/opt/n8n',
-	];
-	for (const gp of globalPaths) {
-		candidateDirs.push(gp);
-	}
-
-	// 3. Try resolving relative to known n8n packages
-	const n8nPackages = [
-		'@n8n/n8n-nodes-langchain',
-		'n8n-nodes-base',
-		'n8n-workflow',
-		'n8n',
-	];
-	for (const pkg of n8nPackages) {
-		try {
-			const pkgPath = require.resolve(pkg);
-			let dir = path.dirname(pkgPath);
-			while (dir) {
-				candidateDirs.push(dir);
-				const parent = path.dirname(dir);
-				if (parent === dir) break;
-				dir = parent;
-			}
-		} catch (_) {}
-	}
-
-	const uniqueDirs = [...new Set(candidateDirs)];
-
-	// 4. Try require.resolve with search starting paths
-	for (const sDir of uniqueDirs) {
-		try {
-			const resolved = require.resolve(dependencyName, { paths: [sDir] });
-			const res = tryRequire(resolved);
-			if (res) return res;
-		} catch (_) {}
-	}
-
-	// 5. Direct path checks in candidates
-	for (const dir of uniqueDirs) {
-		let res = tryRequire(path.join(dir, 'node_modules', dependencyName));
-		if (res) return res;
-
-		res = tryRequire(path.join(dir, 'node_modules', '@n8n', 'n8n-nodes-langchain', 'node_modules', dependencyName));
-		if (res) return res;
-
-		res = tryRequire(path.join(dir, dependencyName));
-		if (res) return res;
-	}
-
-	throw new Error(`Could not resolve ${dependencyName} from n8n's runtime`);
-}
+export { requireN8nDependency };
 
 export function getAiUtilities(): any {
-	try {
-		const dep = ['@n8n', 'ai-utilities'].join('/');
-		return requireN8nDependency(dep);
-	} catch (e) {
-		return {
-			getConnectionHintNoticeField: (hints: any) => ({
-				displayName: '',
-				name: 'notice',
-				type: 'notice',
-				default: '',
-			}),
-			logWrapper: (instance: any, context: any) => instance,
-		};
-	}
+	return getSharedAiUtilities(true);
+}
+
+function createEmbeddingsOpenRouterFetch(extraBody: {
+	provider?: Record<string, unknown>;
+	input_type?: string;
+	session_id?: string;
+	user?: string;
+}): typeof fetch {
+	return async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		if (init && typeof init.body === 'string') {
+			try {
+				const parsed = JSON.parse(init.body);
+				if (extraBody.provider && Object.keys(extraBody.provider).length > 0) {
+					parsed.provider = extraBody.provider;
+				}
+				if (extraBody.input_type) {
+					parsed.input_type = extraBody.input_type;
+				}
+				if (extraBody.session_id) {
+					parsed.session_id = extraBody.session_id;
+				}
+				if (extraBody.user) {
+					parsed.user = extraBody.user;
+				}
+				return fetch(url, { ...init, body: JSON.stringify(parsed) });
+			} catch {
+				// Fall through with original payload if body is not JSON
+			}
+		}
+		return fetch(url, init);
+	};
 }
 
 export class EmbeddingsOpenRouter implements INodeType {
@@ -206,17 +125,197 @@ export class EmbeddingsOpenRouter implements INodeType {
 					},
 				],
 			},
+			{
+				displayName: 'Options',
+				name: 'options',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				options: [
+					{
+						displayName: 'Batch Size',
+						name: 'batchSize',
+						type: 'number',
+						typeOptions: {
+							minValue: 1,
+							numberPrecision: 0,
+						},
+						default: 512,
+						description: 'Maximum number of texts to send in a single embedding batch request',
+					},
+					{
+						displayName: 'Dimensions',
+						name: 'dimensions',
+						type: 'number',
+						typeOptions: {
+							minValue: 0,
+							numberPrecision: 0,
+						},
+						default: 0,
+						description:
+							'Output embedding vector dimensions for models supporting Matryoshka/custom dimensions (0 uses the model default)',
+					},
+					{
+						displayName: 'Input Type',
+						name: 'inputType',
+						type: 'options',
+						options: [
+							{ name: 'Default (Omit)', value: '' },
+							{ name: 'Search Query', value: 'search_query' },
+							{ name: 'Search Document', value: 'search_document' },
+							{ name: 'Classification', value: 'classification' },
+							{ name: 'Clustering', value: 'clustering' },
+						],
+						default: '',
+						description: 'Optional input type hint for retrieval-optimized embedding models (e.g. Voyage, Cohere)',
+					},
+					{
+						displayName: 'Strip New Lines',
+						name: 'stripNewLines',
+						type: 'boolean',
+						default: true,
+						description: 'Whether to strip newline characters from input text before generating embeddings',
+					},
+					{
+						displayName: 'Timeout (ms)',
+						name: 'timeout',
+						type: 'number',
+						typeOptions: {
+							minValue: 1000,
+							numberPrecision: 0,
+						},
+						default: 60000,
+						description: 'Maximum time in milliseconds to wait for an embedding response before aborting',
+					},
+					{
+						displayName: 'Provider Endpoint',
+						name: 'providerEndpoint',
+						type: 'options',
+						typeOptions: {
+							loadOptionsMethod: 'getProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: '',
+						description:
+							'Select a specific provider endpoint for this embedding model. Leave on Default / Auto for OpenRouter automatic routing and failover.',
+					},
+					{
+						displayName: 'Provider Endpoint Mode',
+						name: 'providerPinningMode',
+						type: 'options',
+						options: [
+							{
+								name: 'Prefer First with Failover (provider.order)',
+								value: 'prefer_order',
+								description: 'Try the selected provider first and automatically fail over if unavailable',
+							},
+							{
+								name: 'Strict Lock Only (provider.only)',
+								value: 'strict_only',
+								description: 'Restrict execution strictly to the selected provider without falling back',
+							},
+						],
+						default: 'prefer_order',
+						description: "How 'providerEndpoint' should be enforced by OpenRouter routing",
+					},
+					{
+						displayName: 'Allow Provider Fallbacks',
+						name: 'allowFallbacks',
+						type: 'boolean',
+						default: true,
+						description:
+							'Whether to allow OpenRouter to automatically fall back to backup providers if the preferred provider fails',
+					},
+					{
+						displayName: 'Custom Provider Order',
+						name: 'customProviderOrder',
+						type: 'string',
+						default: '',
+						placeholder: 'openai, azure',
+						description: 'Comma-separated list of provider slugs to try in priority order',
+					},
+					{
+						displayName: 'Only Allow Providers',
+						name: 'customProvidersOnly',
+						type: 'string',
+						default: '',
+						placeholder: 'openai, voyageai',
+						description: 'Comma-separated allowlist of provider slugs permitted to serve requests',
+					},
+					{
+						displayName: 'Ignore Providers',
+						name: 'customProvidersIgnore',
+						type: 'string',
+						default: '',
+						placeholder: 'provider-slug',
+						description: 'Comma-separated list of provider slugs to exclude from routing',
+					},
+					{
+						displayName: 'Provider Sort Strategy',
+						name: 'providerSort',
+						type: 'options',
+						options: [
+							{ name: 'Default (OpenRouter Auto)', value: 'default' },
+							{ name: 'Lowest Price', value: 'price' },
+							{ name: 'Highest Throughput', value: 'throughput' },
+							{ name: 'Lowest Latency', value: 'latency' },
+						],
+						default: 'default',
+						description: 'Prioritize providers by price, throughput, or latency',
+					},
+					{
+						displayName: 'Data Collection Policy',
+						name: 'dataCollection',
+						type: 'options',
+						options: [
+							{ name: 'Default (Account Setting)', value: 'default' },
+							{ name: 'Allow', value: 'allow' },
+							{ name: 'Deny (No Training / Logging)', value: 'deny' },
+						],
+						default: 'default',
+						description: 'Control whether providers that retain or train on user data may serve requests',
+					},
+					{
+						displayName: 'Zero Data Retention (ZDR)',
+						name: 'zdr',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to restrict routing strictly to Zero Data Retention (ZDR) endpoints',
+					},
+					{
+						displayName: 'Session ID',
+						name: 'sessionId',
+						type: 'string',
+						default: '',
+						placeholder: 'rag-indexing-session-1',
+						description: 'Optional identifier (max 256 chars) for grouping related requests in OpenRouter observability',
+					},
+					{
+						displayName: 'End-User ID',
+						name: 'user',
+						type: 'string',
+						default: '',
+						placeholder: 'user-1234',
+						description: 'Optional stable identifier for your end-user forwarded to OpenRouter analytics',
+					},
+				],
+			},
 		],
 	};
 
 	methods = {
+		loadOptions: {
+			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this);
+			},
+		},
 		listSearch: {
 			async searchModels(this: ILoadOptionsFunctions, filter?: string): Promise<INodeListSearchResult> {
 				let models: any[] = [];
 				try {
-					let credentials: { apiKey?: string } | undefined;
+					let credentials: Partial<OpenRouterCredentials> | undefined;
 					try {
-						credentials = await this.getCredentials('openRouterCommunityApi');
+						credentials = (await this.getCredentials('openRouterCommunityApi')) as Partial<OpenRouterCredentials>;
 					} catch (_) {}
 
 					const headers: Record<string, string> = {};
@@ -224,9 +323,10 @@ export class EmbeddingsOpenRouter implements INodeType {
 						headers.Authorization = `Bearer ${credentials.apiKey}`;
 					}
 
+					const baseUrl = normalizeOpenRouterBaseUrl(credentials?.baseUrl);
 					const response = await this.helpers.request({
 						method: 'GET',
-						url: 'https://openrouter.ai/api/v1/models?output_modalities=embeddings',
+						url: `${baseUrl}/models?output_modalities=embeddings`,
 						headers,
 						json: true,
 					});
@@ -321,26 +421,73 @@ export class EmbeddingsOpenRouter implements INodeType {
 	};
 
 	async supplyData(this: ISupplyDataFunctions, itemIndex: number): Promise<SupplyData> {
-		const credentials = await this.getCredentials<{ apiKey: string, siteUrl?: string, appName?: string }>('openRouterCommunityApi');
+		const credentials = await this.getCredentials<OpenRouterCredentials>('openRouterCommunityApi');
+		const modelName = extractModelId(this.getNodeParameter('model', itemIndex));
+		const options = (this.getNodeParameter('options', itemIndex, {}) as OpenRouterProviderOptionsInput & {
+			batchSize?: number;
+			dimensions?: number;
+			inputType?: string;
+			stripNewLines?: boolean;
+			timeout?: number;
+			sessionId?: string;
+			user?: string;
+		}) || {};
 
-		let modelName = this.getNodeParameter('model', itemIndex) as any;
-		if (modelName && typeof modelName === 'object' && modelName.value) {
-			modelName = modelName.value;
+		const baseURL = normalizeOpenRouterBaseUrl(credentials.baseUrl);
+		const appName = credentials.appName || 'n8n OpenRouter Node';
+		const sessionId = sanitizeSessionId(options.sessionId, credentials.defaultSessionId);
+		const defaultHeaders: Record<string, string> = {
+			'HTTP-Referer': credentials.siteUrl || 'https://n8n.io',
+			'X-Title': appName,
+			'X-OpenRouter-Title': appName,
+		};
+		if (sessionId) {
+			defaultHeaders['x-session-id'] = sessionId;
 		}
-		modelName = modelName as string;
 
-		const { OpenAIEmbeddings } = requireN8nDependency('@langchain/openai');
-		const embeddings = new OpenAIEmbeddings({
+		const routing = buildOpenRouterProviderObject(options, {
+			supportsServiceTier: false,
+			supportsMaxPrice: false,
+		});
+
+		const configuration: Record<string, unknown> = {
+			baseURL,
+			defaultHeaders,
+		};
+
+		const inputType = options.inputType && options.inputType.trim() ? options.inputType.trim() : undefined;
+		const user = options.user && options.user.trim() ? options.user.trim() : undefined;
+
+		if (routing.provider || inputType || sessionId || user) {
+			configuration.fetch = createEmbeddingsOpenRouterFetch({
+				provider: routing.provider,
+				input_type: inputType,
+				session_id: sessionId,
+				user,
+			});
+		}
+
+		const embeddingsConfig: Record<string, unknown> = {
 			openAIApiKey: credentials.apiKey,
 			modelName,
-			configuration: {
-				baseURL: 'https://openrouter.ai/api/v1',
-				defaultHeaders: {
-					'HTTP-Referer': credentials.siteUrl || 'https://n8n.io',
-					'X-Title': credentials.appName || 'n8n OpenRouter Node',
-				},
-			},
-		});
+			configuration,
+		};
+
+		if (typeof options.dimensions === 'number' && options.dimensions > 0) {
+			embeddingsConfig.dimensions = options.dimensions;
+		}
+		if (typeof options.batchSize === 'number' && options.batchSize > 0) {
+			embeddingsConfig.batchSize = options.batchSize;
+		}
+		if (typeof options.stripNewLines === 'boolean') {
+			embeddingsConfig.stripNewLines = options.stripNewLines;
+		}
+		if (typeof options.timeout === 'number' && options.timeout > 0) {
+			embeddingsConfig.timeout = options.timeout;
+		}
+
+		const { OpenAIEmbeddings } = requireN8nDependency('@langchain/openai');
+		const embeddings = new OpenAIEmbeddings(embeddingsConfig);
 
 		return {
 			response: getAiUtilities().logWrapper(embeddings, this),

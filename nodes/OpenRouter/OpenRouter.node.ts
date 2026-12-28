@@ -8,6 +8,17 @@ import {
 	INodeListSearchResult,
 	NodeOperationError,
 } from 'n8n-workflow';
+import {
+	buildFallbackModelsList,
+	buildOpenRouterHeaders,
+	buildOpenRouterProviderObject,
+	extractModelId,
+	loadOpenRouterModelEndpoints,
+	normalizeOpenRouterBaseUrl,
+	parseCsvOrNewlineList,
+	sanitizeSessionId,
+	type OpenRouterCredentials,
+} from '../shared/openRouterHelpers';
 
 export function extractImageUrls(input: any): string[] {
 	if (!input) return [];
@@ -207,54 +218,7 @@ export function buildMediaContent(
 }
 
 export function buildProviderRouting(options: any): { provider?: Record<string, unknown>; service_tier?: string } {
-	const provider: Record<string, unknown> = {};
-	const onlyList: string[] = [];
-
-	if (options.providerEndpoint && typeof options.providerEndpoint === 'string' && options.providerEndpoint.trim()) {
-		onlyList.push(options.providerEndpoint.trim());
-	}
-	if (options.customProvidersOnly && typeof options.customProvidersOnly === 'string') {
-		const customOnly = options.customProvidersOnly.split(',').map((s: string) => s.trim()).filter(Boolean);
-		for (const o of customOnly) {
-			if (!onlyList.includes(o)) onlyList.push(o);
-		}
-	}
-	if (onlyList.length > 0) {
-		provider.only = onlyList;
-	}
-
-	if (options.customProviderOrder && typeof options.customProviderOrder === 'string') {
-		const order = options.customProviderOrder.split(',').map((s: string) => s.trim()).filter(Boolean);
-		if (order.length > 0) provider.order = order;
-	}
-
-	if (options.customProvidersIgnore && typeof options.customProvidersIgnore === 'string') {
-		const ignore = options.customProvidersIgnore.split(',').map((s: string) => s.trim()).filter(Boolean);
-		if (ignore.length > 0) provider.ignore = ignore;
-	}
-
-	// Only inject allow_fallbacks when explicitly false (strict pinning).
-	// Default true matches OpenRouter's own default — no need to pollute every request.
-	if (options.allowFallbacks === false) {
-		provider.allow_fallbacks = false;
-	}
-
-	if (options.providerSort && options.providerSort !== 'default') {
-		provider.sort = options.providerSort;
-	}
-
-	if (options.dataCollection && options.dataCollection !== 'default') {
-		provider.data_collection = options.dataCollection;
-	}
-
-	const result: { provider?: Record<string, unknown>; service_tier?: string } = {};
-	if (Object.keys(provider).length > 0) {
-		result.provider = provider;
-	}
-	if (options.serviceTier && options.serviceTier !== 'auto') {
-		result.service_tier = options.serviceTier;
-	}
-	return result;
+	return buildOpenRouterProviderObject(options);
 }
 
 export class OpenRouter implements INodeType {
@@ -306,6 +270,9 @@ export class OpenRouter implements INodeType {
 				default: { mode: 'list', value: '' },
 				required: true,
 				description: 'Choose from the list, or specify an ID',
+				typeOptions: {
+					loadOptionsDependsOn: ['operation'],
+				},
 				modes: [
 					{
 						displayName: 'From List',
@@ -539,16 +506,96 @@ export class OpenRouter implements INodeType {
 						description: 'Controls diversity via nucleus sampling',
 					},
 					{
+						displayName: 'Response Format',
+						name: 'responseFormat',
+						type: 'options',
+						default: 'text',
+						description: 'Force output format when supported by the model',
+						options: [
+							{ name: 'Text', value: 'text' },
+							{ name: 'JSON Object', value: 'json_object' },
+						],
+					},
+					{
+						displayName: 'Reasoning Effort',
+						name: 'reasoningEffort',
+						type: 'options',
+						default: 'default',
+						description: 'Control reasoning effort for supported reasoning models (Claude, Gemini, GPT, DeepSeek, etc.)',
+						options: [
+							{ name: 'Default (Model Default)', value: 'default' },
+							{ name: 'None', value: 'none' },
+							{ name: 'Minimal', value: 'minimal' },
+							{ name: 'Low', value: 'low' },
+							{ name: 'Medium', value: 'medium' },
+							{ name: 'High', value: 'high' },
+							{ name: 'Extra High (xhigh)', value: 'xhigh' },
+							{ name: 'Max', value: 'max' },
+						],
+					},
+					{
+						displayName: 'Fallback Models',
+						name: 'fallbackModels',
+						type: 'string',
+						default: '',
+						placeholder: 'google/gemini-3-flash, openai/gpt-5-mini',
+						description:
+							'Comma- or newline-separated backup models tried automatically by OpenRouter if the primary model fails (rate limits, downtime, moderation, or context limits)',
+					},
+					{
 						displayName: 'Provider / Endpoint',
 						name: 'providerEndpoint',
 						type: 'options',
 						typeOptions: {
 							loadOptionsMethod: 'getProviders',
-							loadOptionsDependsOn: ['model'],
+							loadOptionsDependsOn: ['model.value', 'model'],
 						},
 						default: '',
 						description:
-							'Route requests to a specific provider endpoint for this model. <a href="https://openrouter.ai/docs/features/provider-routing">Learn more</a>.',
+							'Route requests to a specific provider endpoint for this model. <a href="https://openrouter.ai/docs/guides/routing/provider-selection">Learn more</a>.',
+					},
+					{
+						displayName: 'Provider Selection Behavior',
+						name: 'providerPinningMode',
+						type: 'options',
+						default: 'prefer_order',
+						description: 'Whether the selected provider is tried first with failover or strictly locked',
+						options: [
+							{
+								name: 'Prefer First (Soft Order + Failover)',
+								value: 'prefer_order',
+								description: 'Puts the chosen provider first in provider.order and allows failover if unavailable',
+							},
+							{
+								name: 'Lock Strictly (Hard Only - No Failover Outside)',
+								value: 'strict_only',
+								description: 'Puts the chosen provider in provider.only so requests never route outside it',
+							},
+						],
+					},
+					{
+						displayName: 'Custom Provider Order',
+						name: 'customProviderOrder',
+						type: 'string',
+						default: '',
+						placeholder: 'anthropic, google-vertex, amazon-bedrock',
+						description: 'Comma- or newline-separated provider slugs to try in priority order (soft preference)',
+					},
+					{
+						displayName: 'Restrict Providers (Only)',
+						name: 'customProvidersOnly',
+						type: 'string',
+						default: '',
+						placeholder: 'anthropic, amazon-bedrock',
+						description: 'Comma- or newline-separated allowlist of provider slugs. Requests never route outside this list.',
+					},
+					{
+						displayName: 'Ignore Providers',
+						name: 'customProvidersIgnore',
+						type: 'string',
+						default: '',
+						placeholder: 'deepinfra, together',
+						description: 'Comma- or newline-separated provider slugs to exclude from routing',
 					},
 					{
 						displayName: 'Allow Fallbacks',
@@ -559,12 +606,20 @@ export class OpenRouter implements INodeType {
 							'Whether to allow fallback to other providers if the selected provider is unavailable or rate-limited. Set to false to pin strictly.',
 					},
 					{
+						displayName: 'Require Parameters',
+						name: 'requireParameters',
+						type: 'boolean',
+						default: false,
+						description:
+							'Whether to route only to providers that support all parameters included in the request',
+					},
+					{
 						displayName: 'Service Tier',
 						name: 'serviceTier',
 						type: 'options',
 						default: 'auto',
 						description:
-							'Select an inference service tier. Flex tier offers significant cost savings.',
+							'Select an inference service tier. Flex tier offers significant cost savings; Ultrafast prioritizes lowest-latency endpoints.',
 						options: [
 							{
 								name: 'Auto (Default)',
@@ -582,6 +637,12 @@ export class OpenRouter implements INodeType {
 								value: 'priority',
 								description:
 									'Route to priority endpoints for higher throughput and reduced queueing',
+							},
+							{
+								name: 'Ultrafast',
+								value: 'ultrafast',
+								description:
+									'Prefer ultrafast endpoints and fall back to priority, then default endpoints',
 							},
 						],
 					},
@@ -615,6 +676,32 @@ export class OpenRouter implements INodeType {
 						],
 					},
 					{
+						displayName: 'Sort Partition (With Fallback Models)',
+						name: 'sortPartition',
+						type: 'options',
+						default: 'model',
+						description: 'How endpoints are grouped when sorting across multiple fallback models',
+						options: [
+							{
+								name: 'By Model (Try Primary First)',
+								value: 'model',
+								description: 'Always try all endpoints of the primary model before falling back to backup models',
+							},
+							{
+								name: 'None (Sort Globally Across All Models)',
+								value: 'none',
+								description: 'Sort all endpoints across primary and fallback models together by price, throughput, or latency',
+							},
+						],
+					},
+					{
+						displayName: 'Zero Data Retention (ZDR)',
+						name: 'zdr',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to restrict routing strictly to OpenRouter Zero Data Retention (ZDR) endpoints',
+					},
+					{
 						displayName: 'Data Collection Policy',
 						name: 'dataCollection',
 						type: 'options',
@@ -627,9 +714,9 @@ export class OpenRouter implements INodeType {
 								description: 'Allow according to OpenRouter account settings',
 							},
 							{
-								name: 'Deny (Zero Data Retention)',
+								name: 'Deny (No Training / Retention)',
 								value: 'deny',
-								description: 'Only route to providers with zero data retention policies',
+								description: 'Only route to providers with zero data collection policies',
 							},
 							{
 								name: 'Allow',
@@ -637,6 +724,81 @@ export class OpenRouter implements INodeType {
 								description: 'Allow providers regardless of retention policy',
 							},
 						],
+					},
+					{
+						displayName: 'Prompt Caching',
+						name: 'promptCaching',
+						type: 'options',
+						default: 'off',
+						description: 'Inject explicit cache_control breakpoints for Anthropic/Alibaba prompt caching',
+						options: [
+							{ name: 'Off / Implicit Only', value: 'off' },
+							{ name: 'System Message Only', value: 'system' },
+							{ name: 'System + Last User Message', value: 'system_and_last_user' },
+						],
+					},
+					{
+						displayName: 'Prompt Cache TTL',
+						name: 'cacheTtl',
+						type: 'options',
+						default: 'default',
+						description: 'Retention duration for explicit Anthropic cache_control breakpoints',
+						options: [
+							{ name: '5 Minutes (Default)', value: 'default' },
+							{ name: '1 Hour (Extended)', value: '1h' },
+						],
+					},
+					{
+						displayName: 'Enable Response Caching',
+						name: 'enableResponseCache',
+						type: 'boolean',
+						default: false,
+						description:
+							'Whether to send X-OpenRouter-Cache: true to cache exact-match responses at OpenRouter with zero billing on cache hits',
+					},
+					{
+						displayName: 'Enable Web Search Plugin',
+						name: 'enableWebSearch',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to attach OpenRouter Web Search plugin (id: "web") for real-time web grounding',
+					},
+					{
+						displayName: 'Enable Response Healing Plugin',
+						name: 'enableResponseHealing',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to attach OpenRouter Response Healing plugin to repair malformed JSON responses',
+					},
+					{
+						displayName: 'PDF Parser Engine',
+						name: 'pdfEngine',
+						type: 'options',
+						default: 'default',
+						description: 'Choose the OpenRouter file-parser engine when analyzing PDF files',
+						options: [
+							{ name: 'Default (OpenRouter Auto)', value: 'default' },
+							{ name: 'PDF Text (Free / Fast for Text PDFs)', value: 'pdf-text' },
+							{ name: 'Mistral OCR (Best for Scanned / Complex PDFs)', value: 'mistral-ocr' },
+							{ name: 'Native (Pass Directly to Model)', value: 'native' },
+						],
+					},
+					{
+						displayName: 'Session ID (Sticky Cache & Logs)',
+						name: 'sessionId',
+						type: 'string',
+						default: '',
+						placeholder: '={{ $json.sessionId }}',
+						description:
+							'Stable session ID (max 256 chars) sent as session_id and x-session-id for immediate sticky prompt caching and cross-modality log grouping',
+					},
+					{
+						displayName: 'End-User ID',
+						name: 'user',
+						type: 'string',
+						default: '',
+						placeholder: 'user_12345',
+						description: 'End-user identifier for OpenRouter usage tracking and abuse prevention',
 					},
 				],
 			},
@@ -646,12 +808,21 @@ export class OpenRouter implements INodeType {
 	methods = {
 		listSearch: {
 			async searchModels(this: ILoadOptionsFunctions, filter?: string): Promise<INodeListSearchResult> {
-				const credentials = await this.getCredentials('openRouterCommunityApi');
-				const operation = this.getNodeParameter('operation', undefined) as string;
+				const credentials = (await this.getCredentials('openRouterCommunityApi')) as OpenRouterCredentials;
+				let operation = 'message';
+				try {
+					const curr = this.getCurrentNodeParameter('operation') as string | undefined;
+					operation = curr || (this.getNodeParameter('operation', 0) as string) || 'message';
+				} catch {
+					try {
+						operation = (this.getNodeParameter('operation', undefined) as string) || 'message';
+					} catch {}
+				}
 
+				const baseUrl = normalizeOpenRouterBaseUrl(credentials?.baseUrl);
 				const response = await this.helpers.request({
 					method: 'GET',
-					url: 'https://openrouter.ai/api/v1/models?output_modalities=text',
+					url: `${baseUrl}/models?output_modalities=text`,
 					headers: {
 						Authorization: `Bearer ${credentials.apiKey}`,
 					},
@@ -695,128 +866,7 @@ export class OpenRouter implements INodeType {
 		},
 		loadOptions: {
 			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				const credentials = (await this.getCredentials('openRouterCommunityApi')) as {
-					apiKey: string;
-					siteUrl?: string;
-					appName?: string;
-				};
-
-				let model = '';
-				try {
-					const modelParam = this.getNodeParameter('model', 0) as any;
-					if (typeof modelParam === 'object' && modelParam !== null && 'value' in modelParam) {
-						model = (modelParam.value || '').toString().trim();
-					} else if (typeof modelParam === 'string') {
-						model = modelParam.trim();
-					}
-				} catch {
-					try {
-						const modelParam = this.getCurrentNodeParameter('model') as any;
-						if (typeof modelParam === 'object' && modelParam !== null && 'value' in modelParam) {
-							model = (modelParam.value || '').toString().trim();
-						} else if (typeof modelParam === 'string') {
-							model = modelParam.trim();
-						}
-					} catch {}
-				}
-
-				if (!model) {
-					return [
-						{
-							name: 'Default / Auto (Select a model above first)',
-							value: '',
-							description: 'OpenRouter will route requests automatically',
-						},
-					];
-				}
-
-				const cleanModel = model.startsWith('~') ? model.substring(1) : model;
-				const url = `https://openrouter.ai/api/v1/models/${cleanModel}/endpoints`;
-
-				try {
-					const headers: Record<string, string> = {
-						'HTTP-Referer': credentials?.siteUrl || 'https://n8n.io',
-						'X-Title': credentials?.appName || 'n8n OpenRouter Node',
-					};
-					if (credentials?.apiKey) {
-						headers.Authorization = `Bearer ${credentials.apiKey}`;
-					}
-
-					const response = await this.helpers.request({
-						method: 'GET',
-						url,
-						headers,
-						json: true,
-					});
-
-					const endpoints = response?.data?.endpoints || [];
-					if (!Array.isArray(endpoints) || endpoints.length === 0) {
-						return [
-							{
-								name: 'Default / Auto (OpenRouter automatic routing)',
-								value: '',
-								description:
-									'OpenRouter routes automatically to the best provider for this model',
-							},
-						];
-					}
-
-					const options: INodePropertyOptions[] = [
-						{
-							name: 'Default / Auto (OpenRouter automatic routing)',
-							value: '',
-							description: 'Allow OpenRouter to select the best provider automatically',
-						},
-					];
-
-					for (const ep of endpoints) {
-						const tag = ep.tag || '';
-						if (!tag) continue;
-						const providerName = ep.provider_name || 'Unknown Provider';
-						const quant =
-							ep.quantization && ep.quantization !== 'unknown' ? ` [${ep.quantization}]` : '';
-
-						const promptPerM = ep.pricing?.prompt
-							? (parseFloat(ep.pricing.prompt) * 1_000_000).toFixed(2)
-							: '';
-						const compPerM = ep.pricing?.completion
-							? (parseFloat(ep.pricing.completion) * 1_000_000).toFixed(2)
-							: '';
-						const pricingStr =
-							promptPerM && compPerM ? ` ($${promptPerM} / $${compPerM} per 1M tokens)` : '';
-
-						let label = `${providerName}: ${tag}${quant}${pricingStr}`;
-						if (tag.includes('/flex') && !label.includes('Flex')) {
-							label = `${providerName} (Flex): ${tag}${quant}${pricingStr}`;
-						} else if (tag.includes('/priority') && !label.includes('Priority')) {
-							label = `${providerName} (Priority): ${tag}${quant}${pricingStr}`;
-						}
-
-						const uptime =
-							ep.uptime_last_1d !== null && ep.uptime_last_1d !== undefined
-								? ` | 24h Uptime: ${Number(ep.uptime_last_1d).toFixed(1)}%`
-								: '';
-						const contextLen = ep.context_length
-							? ` | Context: ${ep.context_length.toLocaleString()}`
-							: '';
-
-						options.push({
-							name: label,
-							value: tag,
-							description: `Provider: ${providerName} | Tag: ${tag}${contextLen}${uptime}`,
-						});
-					}
-
-					return options;
-				} catch (error) {
-					return [
-						{
-							name: 'Default / Auto (OpenRouter automatic routing)',
-							value: '',
-							description: 'OpenRouter will route requests automatically',
-						},
-					];
-				}
+				return loadOpenRouterModelEndpoints(this);
 			},
 		},
 	};
@@ -824,50 +874,112 @@ export class OpenRouter implements INodeType {
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
 		const returnData: INodeExecutionData[] = [];
-		const credentials = await this.getCredentials<{ apiKey: string, siteUrl?: string, appName?: string }>('openRouterCommunityApi');
+		const credentials = await this.getCredentials<OpenRouterCredentials>('openRouterCommunityApi');
+		const baseUrl = normalizeOpenRouterBaseUrl(credentials.baseUrl);
 		const operation = this.getNodeParameter('operation', 0) as string;
 
-		const defaultHeaders = {
-			'Authorization': `Bearer ${credentials.apiKey}`,
-			'HTTP-Referer': credentials.siteUrl || 'https://n8n.io',
-			'X-Title': credentials.appName || 'n8n OpenRouter Node',
+		const applyCommonOptions = (body: any, messages: any[], model: string, options: any) => {
+			if (options.temperature !== undefined) body.temperature = options.temperature;
+			if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;
+			if (options.topP !== undefined) body.top_p = options.topP;
+			if (options.responseFormat && options.responseFormat !== 'text') {
+				body.response_format = { type: options.responseFormat };
+			}
+			if (options.reasoningEffort && options.reasoningEffort !== 'default') {
+				body.reasoning = { effort: options.reasoningEffort };
+			}
+
+			const fallbackList = buildFallbackModelsList(model, options.fallbackModels);
+			if (fallbackList) {
+				body.models = fallbackList;
+			}
+
+			const routing = buildProviderRouting(options);
+			if (routing.provider) body.provider = routing.provider;
+			if (routing.service_tier) body.service_tier = routing.service_tier;
+
+			const sessionId = sanitizeSessionId(options.sessionId, credentials.defaultSessionId);
+			if (sessionId) {
+				body.session_id = sessionId;
+			}
+			if (options.user && typeof options.user === 'string' && options.user.trim()) {
+				body.user = options.user.trim();
+			}
+
+			const plugins: Array<Record<string, unknown>> = [];
+			if (options.enableWebSearch === true) {
+				plugins.push({ id: 'web' });
+			}
+			if (options.enableResponseHealing === true) {
+				plugins.push({ id: 'response-healing' });
+			}
+			if (options.pdfEngine && options.pdfEngine !== 'default') {
+				plugins.push({ id: 'file-parser', pdf: { engine: options.pdfEngine } });
+			}
+			if (plugins.length > 0) {
+				body.plugins = plugins;
+			}
+
+			if (options.promptCaching === 'system' || options.promptCaching === 'system_and_last_user') {
+				const marker: { type: 'ephemeral'; ttl?: string } = { type: 'ephemeral' };
+				if (options.cacheTtl === '1h') marker.ttl = '1h';
+
+				const applyMarker = (msg: any, m: { type: 'ephemeral'; ttl?: string }) => {
+					if (typeof msg.content === 'string') {
+						msg.content = [{ type: 'text', text: msg.content, cache_control: m }];
+					} else if (Array.isArray(msg.content) && msg.content.length > 0) {
+						const lastBlock = msg.content[msg.content.length - 1];
+						if (lastBlock && typeof lastBlock === 'object') {
+							lastBlock.cache_control = m;
+						}
+					}
+				};
+
+				for (const msg of messages) {
+					if (msg.role === 'system') applyMarker(msg, { ...marker });
+				}
+				if (options.promptCaching === 'system_and_last_user') {
+					for (let idx = messages.length - 1; idx >= 0; idx--) {
+						if (messages[idx].role === 'user') {
+							applyMarker(messages[idx], { type: 'ephemeral' });
+							break;
+						}
+					}
+				}
+			}
 		};
 
 		for (let i = 0; i < items.length; i++) {
 			try {
-				let model = this.getNodeParameter('model', i) as any;
-				if (model && typeof model === 'object' && model.value) {
-					model = model.value;
-				}
-				model = model as string;
+				const model = extractModelId(this.getNodeParameter('model', i));
 				const options = (this.getNodeParameter('options', i, {}) as any) || {};
+				const headers = buildOpenRouterHeaders(credentials, {
+					defaultTitle: 'n8n OpenRouter Node',
+					sessionId: options.sessionId,
+					enableResponseCache: options.enableResponseCache === true,
+					contentTypeJson: true,
+				});
 
 				if (operation === 'message') {
 					const prompt = this.getNodeParameter('prompt', i) as string;
 					const systemPrompt = this.getNodeParameter('systemPrompt', i, '') as string;
-					
+
 					const messages: any[] = [];
 					if (typeof systemPrompt === 'string' && systemPrompt.trim().length > 0) {
 						messages.push({ role: 'system', content: systemPrompt });
 					}
-					messages.push({ role: 'user', content: prompt });
+					messages.push({ role: 'user', content: typeof prompt === 'string' ? prompt : '' });
 
 					const body: any = {
 						model,
 						messages,
 					};
-					if (options.temperature !== undefined) body.temperature = options.temperature;
-					if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;
-					if (options.topP !== undefined) body.top_p = options.topP;
-
-					const routing = buildProviderRouting(options);
-					if (routing.provider) body.provider = routing.provider;
-					if (routing.service_tier) body.service_tier = routing.service_tier;
+					applyCommonOptions(body, messages, model, options);
 
 					const response = await this.helpers.request({
 						method: 'POST',
-						url: 'https://openrouter.ai/api/v1/chat/completions',
-						headers: { ...defaultHeaders, 'Content-Type': 'application/json' },
+						url: `${baseUrl}/chat/completions`,
+						headers,
 						body,
 						json: true,
 					});
@@ -881,7 +993,7 @@ export class OpenRouter implements INodeType {
 					const systemPrompt = this.getNodeParameter('systemPrompt', i, '') as string;
 					const mediaSource = this.getNodeParameter('mediaSource', i, 'binary') as string;
 					const contentType = this.getNodeParameter('contentType', i, 'auto') as 'auto' | 'file' | 'image' | 'audio' | 'video';
-					const content: any[] = [{ type: 'text', text: prompt }];
+					const content: any[] = [{ type: 'text', text: typeof prompt === 'string' ? prompt : '' }];
 
 					// Process Binary Data
 					if (mediaSource === 'binary' || mediaSource === 'both') {
@@ -916,23 +1028,34 @@ export class OpenRouter implements INodeType {
 						for (const url of urls) {
 							if (urlDelivery === 'download') {
 								try {
-									// helpers.request with encoding:null returns a Buffer in modern n8n.
-									// Avoid resolveWithFullResponse (not guaranteed by n8n's wrapper).
-									const rawResponse = await this.helpers.request({
+									const rawResponse: any = await this.helpers.request({
 										method: 'GET',
 										url,
 										encoding: null,
 										json: false,
+										resolveWithFullResponse: true,
 									});
-									// Safely convert to Buffer regardless of what n8n returns
-									const buffer = Buffer.isBuffer(rawResponse)
-										? rawResponse
-										: Buffer.from(rawResponse as string, 'binary');
-									// Detect MIME from URL extension (no headers available without full response)
+									const isFull =
+										rawResponse &&
+										typeof rawResponse === 'object' &&
+										!Buffer.isBuffer(rawResponse) &&
+										'body' in rawResponse;
+									const bodyData = isFull ? rawResponse.body : rawResponse;
+									const respHeaders = isFull && rawResponse.headers ? rawResponse.headers : {};
+									const headerMime = String(respHeaders['content-type'] || respHeaders['Content-Type'] || '')
+										.split(';')[0]
+										.trim()
+										.toLowerCase();
+									const buffer = Buffer.isBuffer(bodyData)
+										? bodyData
+										: Buffer.from(bodyData as string, 'binary');
 									const urlPath = url.split('?')[0];
 									const urlFilename = urlPath.split('/').pop() || 'downloaded-file';
 									const urlExt = urlFilename.includes('.') ? urlFilename.split('.').pop()?.toLowerCase() : '';
-									const respMime = resolveFileMime('', urlExt || '');
+									const respMime =
+										headerMime && headerMime !== 'application/octet-stream'
+											? headerMime
+											: resolveFileMime('', urlExt || '');
 
 									content.push(
 										buildMediaContent(
@@ -953,7 +1076,7 @@ export class OpenRouter implements INodeType {
 								// Direct URL delivery
 								let targetType = contentType;
 								if (targetType === 'auto') {
-									if (/\.(mp3|wav|ogg|m4a|aac|flac|weba)(\?.*)?$/i.test(url)) {
+									if (/\.(mp3|wav|ogg|m4a|aac|flac|weba|opus)(\?.*)?$/i.test(url)) {
 										targetType = 'audio';
 									} else if (/\.(mp4|webm|mov|avi|mkv|flv|wmv)(\?.*)?$/i.test(url)) {
 										targetType = 'video';
@@ -971,7 +1094,8 @@ export class OpenRouter implements INodeType {
 											url,
 											encoding: null,
 										});
-										const format = /\.wav(\?.*)?$/i.test(url) ? 'wav' : 'mp3';
+										const ext = url.split('?')[0].split('.').pop()?.toLowerCase() || '';
+										const format = resolveAudioFormat('', ext);
 										content.push({
 											type: 'input_audio',
 											input_audio: {
@@ -1034,16 +1158,10 @@ export class OpenRouter implements INodeType {
 						model,
 						messages,
 					};
-					if (options.temperature !== undefined) body.temperature = options.temperature;
-					if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;
-					if (options.topP !== undefined) body.top_p = options.topP;
-
-					const routing = buildProviderRouting(options);
-					if (routing.provider) body.provider = routing.provider;
-					if (routing.service_tier) body.service_tier = routing.service_tier;
+					applyCommonOptions(body, messages, model, options);
 
 					if (options.scaledownEntities && typeof options.scaledownEntities === 'string') {
-						const entities = options.scaledownEntities.split(',').map((s: string) => s.trim()).filter(Boolean);
+						const entities = parseCsvOrNewlineList(options.scaledownEntities);
 						if (entities.length > 0) {
 							body.provider = body.provider || {};
 							body.provider.options = body.provider.options || {};
@@ -1054,8 +1172,8 @@ export class OpenRouter implements INodeType {
 
 					const response = await this.helpers.request({
 						method: 'POST',
-						url: 'https://openrouter.ai/api/v1/chat/completions',
-						headers: { ...defaultHeaders, 'Content-Type': 'application/json' },
+						url: `${baseUrl}/chat/completions`,
+						headers,
 						body,
 						json: true,
 					});

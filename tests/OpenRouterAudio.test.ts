@@ -164,7 +164,7 @@ describe('OpenRouterAudio Node', () => {
 							{
 								type: 'input_audio',
 								input_audio: {
-									data: 'https://example.com/reference.wav',
+									url: 'https://example.com/reference.wav',
 								},
 							},
 							{
@@ -311,6 +311,78 @@ describe('OpenRouterAudio Node', () => {
 
 			expect(result[0][0].json).toHaveProperty('error', 'Audio download failed: 404 Not Found');
 			expect(result[0][0].pairedItem).toEqual({ item: 0 });
+		});
+
+		it('should omit voice when blank, send TTS instructions, opus format, and provider routing', async () => {
+			const mockExecuteFunctions = createMockExecuteFunctions();
+
+			mockExecuteFunctions.getNodeParameter.mockImplementation((paramName: string) => {
+				if (paramName === 'operation') return 'textToSpeech';
+				if (paramName === 'model') return 'qwen/qwen-audio-3.1-tts-next';
+				if (paramName === 'text') return 'Warm welcome message';
+				if (paramName === 'voice') return '';
+				if (paramName === 'enableVoiceCloning') return false;
+				if (paramName === 'ttsOptions') {
+					return {
+						responseFormat: 'opus',
+						instructions: 'Speak warmly and slowly.',
+						customProviderOrder: 'alibaba',
+						zdr: true,
+						sessionId: 'tts-sess-1',
+					};
+				}
+				return undefined;
+			});
+
+			(mockExecuteFunctions.helpers.request as jest.Mock).mockResolvedValue(Buffer.from('opus-bytes'));
+
+			await node.execute.call(mockExecuteFunctions);
+
+			const sentCall = (mockExecuteFunctions.helpers.request as jest.Mock).mock.calls[0][0];
+			expect(sentCall.body.voice).toBeUndefined();
+			expect(sentCall.body.instructions).toBe('Speak warmly and slowly.');
+			expect(sentCall.body.response_format).toBe('opus');
+			expect(sentCall.body.provider).toEqual({ order: ['alibaba'], zdr: true });
+			expect(sentCall.body.session_id).toBe('tts-sess-1');
+		});
+
+		it('should send STT context prompt, provider routing, and declare operation dependency on model', async () => {
+			const modelProp = node.description.properties.find((p) => p.name === 'model');
+			expect(modelProp?.typeOptions?.loadOptionsDependsOn).toContain('operation');
+
+			const mockExecuteFunctions = createMockExecuteFunctions();
+			mockExecuteFunctions.getNodeParameter.mockImplementation((paramName: string) => {
+				if (paramName === 'operation') return 'speechToText';
+				if (paramName === 'model') return 'openai/whisper-large-v3';
+				if (paramName === 'audioSource') return 'url';
+				if (paramName === 'audioUrl') return 'https://example.com/meeting.mp3';
+				if (paramName === 'sttOptions') {
+					return {
+						prompt: 'Expected vocabulary: OpenRouter, GenStaff',
+						customProviderOrder: 'groq, openai',
+						zdr: true,
+						sessionId: 'stt-sess-1',
+					};
+				}
+				return undefined;
+			});
+
+			(mockExecuteFunctions.helpers.request as jest.Mock).mockResolvedValue({
+				text: 'OpenRouter and GenStaff',
+			});
+
+			await node.execute.call(mockExecuteFunctions);
+
+			expect(mockExecuteFunctions.helpers.request).toHaveBeenCalledWith(
+				expect.objectContaining({
+					url: 'https://openrouter.ai/api/v1/audio/transcriptions',
+					body: expect.objectContaining({
+						prompt: 'Expected vocabulary: OpenRouter, GenStaff',
+						provider: { order: ['groq', 'openai'], zdr: true },
+						session_id: 'stt-sess-1',
+					}),
+				}),
+			);
 		});
 	});
 });

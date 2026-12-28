@@ -4,138 +4,26 @@ import {
 	type INodeTypeDescription,
 	type ISupplyDataFunctions,
 	type ILoadOptionsFunctions,
+	type INodePropertyOptions,
 	type SupplyData,
 	type INodeListSearchResult,
 } from 'n8n-workflow';
-import * as path from 'path';
+import {
+	buildOpenRouterProviderObject,
+	extractModelId,
+	getAiUtilities as getSharedAiUtilities,
+	loadOpenRouterModelEndpoints,
+	normalizeOpenRouterBaseUrl,
+	requireN8nDependency,
+	sanitizeSessionId,
+	type OpenRouterCredentials,
+	type OpenRouterProviderOptionsInput,
+} from '../shared/openRouterHelpers';
 
-/* eslint-disable @typescript-eslint/no-var-requires */
-export function requireN8nDependency(dependencyName: string): any {
-	// 1. Try standard require first
-	try {
-		return require(dependencyName);
-	} catch (_) {}
-
-	const tryRequire = (targetPath: string) => {
-		try {
-			return require(targetPath);
-		} catch (_) {
-			return null;
-		}
-	};
-
-	// 2. Collect candidate base directories
-	const candidateDirs: string[] = [];
-
-	// Climb up from __dirname
-	let currentDir = __dirname;
-	while (currentDir) {
-		candidateDirs.push(currentDir);
-		const parent = path.dirname(currentDir);
-		if (parent === currentDir) break;
-		currentDir = parent;
-	}
-
-	// Climb up from process.cwd()
-	try {
-		if (process.cwd()) {
-			let cwdDir = process.cwd();
-			while (cwdDir) {
-				candidateDirs.push(cwdDir);
-				const parent = path.dirname(cwdDir);
-				if (parent === cwdDir) break;
-				cwdDir = parent;
-			}
-		}
-	} catch (_) {}
-
-	// Climb up from require.main.filename
-	if (require.main && require.main.filename) {
-		try {
-			let mainDir = path.dirname(require.main.filename);
-			while (mainDir) {
-				candidateDirs.push(mainDir);
-				const parent = path.dirname(mainDir);
-				if (parent === mainDir) break;
-				mainDir = parent;
-			}
-		} catch (_) {}
-	}
-
-	// Standard Docker / Global n8n paths
-	const globalPaths = [
-		'/home/node',
-		'/data',
-		'/usr/local/lib/node_modules/n8n',
-		'/usr/local/lib/node_modules',
-		'/usr/lib/node_modules',
-		'/opt/n8n',
-	];
-	for (const gp of globalPaths) {
-		candidateDirs.push(gp);
-	}
-
-	// 3. Try resolving relative to known n8n packages
-	const n8nPackages = [
-		'@n8n/n8n-nodes-langchain',
-		'n8n-nodes-base',
-		'n8n-workflow',
-		'n8n',
-	];
-	for (const pkg of n8nPackages) {
-		try {
-			const pkgPath = require.resolve(pkg);
-			let dir = path.dirname(pkgPath);
-			while (dir) {
-				candidateDirs.push(dir);
-				const parent = path.dirname(dir);
-				if (parent === dir) break;
-				dir = parent;
-			}
-		} catch (_) {}
-	}
-
-	const uniqueDirs = [...new Set(candidateDirs)];
-
-	// 4. Try require.resolve with search starting paths
-	for (const sDir of uniqueDirs) {
-		try {
-			const resolved = require.resolve(dependencyName, { paths: [sDir] });
-			const res = tryRequire(resolved);
-			if (res) return res;
-		} catch (_) {}
-	}
-
-	// 5. Direct path checks in candidates
-	for (const dir of uniqueDirs) {
-		let res = tryRequire(path.join(dir, 'node_modules', dependencyName));
-		if (res) return res;
-
-		res = tryRequire(path.join(dir, 'node_modules', '@n8n', 'n8n-nodes-langchain', 'node_modules', dependencyName));
-		if (res) return res;
-
-		res = tryRequire(path.join(dir, dependencyName));
-		if (res) return res;
-	}
-
-	throw new Error(`Could not resolve ${dependencyName} from n8n's runtime`);
-}
+export { requireN8nDependency };
 
 export function getAiUtilities(): any {
-	try {
-		const dep = ['@n8n', 'ai-utilities'].join('/');
-		return requireN8nDependency(dep);
-	} catch (e) {
-		return {
-			getConnectionHintNoticeField: (hints: any) => ({
-				displayName: '',
-				name: 'notice',
-				type: 'notice',
-				default: '',
-			}),
-			logWrapper: (instance: any, context: any) => instance,
-		};
-	}
+	return getSharedAiUtilities(true);
 }
 
 export class RerankerOpenRouter implements INodeType {
@@ -157,7 +45,7 @@ export class RerankerOpenRouter implements INodeType {
 			resources: {
 				primaryDocumentation: [
 					{
-						url: 'https://openrouter.ai/docs/api_reference',
+						url: 'https://openrouter.ai/docs/guides/overview/multimodal/rerank',
 					},
 				],
 			},
@@ -206,17 +94,162 @@ export class RerankerOpenRouter implements INodeType {
 					},
 				],
 			},
+			{
+				displayName: 'Options',
+				name: 'options',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				options: [
+					{
+						displayName: 'Top N',
+						name: 'topN',
+						type: 'number',
+						typeOptions: {
+							minValue: 0,
+							numberPrecision: 0,
+						},
+						default: 0,
+						description:
+							'Maximum number of top-ranked documents to return (0 returns all scored documents)',
+					},
+					{
+						displayName: 'Fallback to Original Order on Error',
+						name: 'fallbackOnError',
+						type: 'boolean',
+						default: false,
+						description:
+							'Whether to return the original document order instead of failing if the rerank API request fails',
+					},
+					{
+						displayName: 'Provider Endpoint',
+						name: 'providerEndpoint',
+						type: 'options',
+						typeOptions: {
+							loadOptionsMethod: 'getProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: '',
+						description:
+							'Select a specific provider endpoint for this rerank model. Leave on Default / Auto for automatic routing and failover.',
+					},
+					{
+						displayName: 'Provider Endpoint Mode',
+						name: 'providerPinningMode',
+						type: 'options',
+						options: [
+							{
+								name: 'Prefer First with Failover (provider.order)',
+								value: 'prefer_order',
+								description: 'Try the selected provider first and automatically fail over if unavailable',
+							},
+							{
+								name: 'Strict Lock Only (provider.only)',
+								value: 'strict_only',
+								description: 'Restrict execution strictly to the selected provider without falling back',
+							},
+						],
+						default: 'prefer_order',
+						description: "How 'providerEndpoint' should be enforced by OpenRouter routing",
+					},
+					{
+						displayName: 'Allow Provider Fallbacks',
+						name: 'allowFallbacks',
+						type: 'boolean',
+						default: true,
+						description:
+							'Whether to allow OpenRouter to automatically fall back to backup providers if the preferred provider fails',
+					},
+					{
+						displayName: 'Custom Provider Order',
+						name: 'customProviderOrder',
+						type: 'string',
+						default: '',
+						placeholder: 'cohere, voyageai',
+						description: 'Comma-separated list of provider slugs to try in priority order',
+					},
+					{
+						displayName: 'Only Allow Providers',
+						name: 'customProvidersOnly',
+						type: 'string',
+						default: '',
+						placeholder: 'cohere',
+						description: 'Comma-separated allowlist of provider slugs permitted to serve requests',
+					},
+					{
+						displayName: 'Ignore Providers',
+						name: 'customProvidersIgnore',
+						type: 'string',
+						default: '',
+						placeholder: 'provider-slug',
+						description: 'Comma-separated list of provider slugs to exclude from routing',
+					},
+					{
+						displayName: 'Provider Sort Strategy',
+						name: 'providerSort',
+						type: 'options',
+						options: [
+							{ name: 'Default (OpenRouter Auto)', value: 'default' },
+							{ name: 'Lowest Price', value: 'price' },
+							{ name: 'Highest Throughput', value: 'throughput' },
+							{ name: 'Lowest Latency', value: 'latency' },
+						],
+						default: 'default',
+						description: 'Prioritize providers by price, throughput, or latency',
+					},
+					{
+						displayName: 'Data Collection Policy',
+						name: 'dataCollection',
+						type: 'options',
+						options: [
+							{ name: 'Default (Account Setting)', value: 'default' },
+							{ name: 'Allow', value: 'allow' },
+							{ name: 'Deny (No Training / Logging)', value: 'deny' },
+						],
+						default: 'default',
+						description: 'Control whether providers that retain or train on user data may serve requests',
+					},
+					{
+						displayName: 'Zero Data Retention (ZDR)',
+						name: 'zdr',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to restrict routing strictly to Zero Data Retention (ZDR) endpoints',
+					},
+					{
+						displayName: 'Session ID',
+						name: 'sessionId',
+						type: 'string',
+						default: '',
+						placeholder: 'rag-session-123',
+						description: 'Optional identifier (max 256 chars) for grouping related requests in OpenRouter observability',
+					},
+					{
+						displayName: 'End-User ID',
+						name: 'user',
+						type: 'string',
+						default: '',
+						placeholder: 'user-1234',
+						description: 'Optional stable identifier for your end-user forwarded to OpenRouter analytics',
+					},
+				],
+			},
 		],
 	};
 
 	methods = {
+		loadOptions: {
+			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this);
+			},
+		},
 		listSearch: {
 			async searchModels(this: ILoadOptionsFunctions, filter?: string): Promise<INodeListSearchResult> {
 				let models: any[] = [];
 				try {
-					let credentials: { apiKey?: string } | undefined;
+					let credentials: Partial<OpenRouterCredentials> | undefined;
 					try {
-						credentials = await this.getCredentials('openRouterCommunityApi');
+						credentials = (await this.getCredentials('openRouterCommunityApi')) as Partial<OpenRouterCredentials>;
 					} catch (_) {}
 
 					const headers: Record<string, string> = {};
@@ -224,9 +257,10 @@ export class RerankerOpenRouter implements INodeType {
 						headers.Authorization = `Bearer ${credentials.apiKey}`;
 					}
 
+					const baseUrl = normalizeOpenRouterBaseUrl(credentials?.baseUrl);
 					const response = await this.helpers.request({
 						method: 'GET',
-						url: 'https://openrouter.ai/api/v1/models?output_modalities=rerank',
+						url: `${baseUrl}/models?output_modalities=rerank`,
 						headers,
 						json: true,
 					});
@@ -316,20 +350,35 @@ export class RerankerOpenRouter implements INodeType {
 	};
 
 	async supplyData(this: ISupplyDataFunctions, itemIndex: number): Promise<SupplyData> {
-		const credentials = await this.getCredentials<{ apiKey: string, siteUrl?: string, appName?: string }>('openRouterCommunityApi');
+		const credentials = await this.getCredentials<OpenRouterCredentials>('openRouterCommunityApi');
+		const modelName = extractModelId(this.getNodeParameter('model', itemIndex));
+		const options = (this.getNodeParameter('options', itemIndex, {}) as OpenRouterProviderOptionsInput & {
+			topN?: number;
+			fallbackOnError?: boolean;
+			sessionId?: string;
+			user?: string;
+		}) || {};
 
-		let modelName = this.getNodeParameter('model', itemIndex) as any;
-		if (modelName && typeof modelName === 'object' && modelName.value) {
-			modelName = modelName.value;
-		}
-		modelName = modelName as string;
+		const routing = buildOpenRouterProviderObject(options, {
+			supportsServiceTier: false,
+			supportsMaxPrice: false,
+		});
 
+		const sessionId = sanitizeSessionId(options.sessionId, credentials.defaultSessionId);
 		const { OpenRouterRerankerAdapter } = requireN8nDependency('./OpenRouterRerankerCompressor');
 		const compressor = new OpenRouterRerankerAdapter(
 			credentials.apiKey,
 			modelName,
 			credentials.siteUrl || 'https://n8n.io',
 			credentials.appName || 'n8n OpenRouter Node',
+			{
+				baseUrl: credentials.baseUrl,
+				topN: typeof options.topN === 'number' && options.topN > 0 ? options.topN : undefined,
+				provider: routing.provider,
+				sessionId,
+				user: options.user && options.user.trim() ? options.user.trim() : undefined,
+				fallbackOnError: options.fallbackOnError === true,
+			},
 		);
 
 		return {

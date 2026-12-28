@@ -3,14 +3,31 @@ import {
 	ILoadOptionsFunctions,
 	INodeExecutionData,
 	INodeListSearchResult,
+	INodePropertyOptions,
 	INodeType,
 	INodeTypeDescription,
 	NodeApiError,
 } from 'n8n-workflow';
+import {
+	buildOpenRouterHeaders,
+	buildOpenRouterProviderObject,
+	extractModelId,
+	loadOpenRouterModelEndpoints,
+	normalizeOpenRouterBaseUrl,
+	sanitizeSessionId,
+	type OpenRouterCredentials,
+} from '../shared/openRouterHelpers';
 
-const VIDEO_API_BASE = 'https://openrouter.ai/api/v1';
 const POLL_INTERVAL_MS = 4000;
 const MAX_POLL_ATTEMPTS = 150; // ~10 minutes max
+
+function getOriginSafe(urlStr: string): string {
+	try {
+		return new URL(urlStr).origin;
+	} catch {
+		return '';
+	}
+}
 
 function sanitizeUrl(rawUrl: string): string {
 	return rawUrl
@@ -207,7 +224,10 @@ export class OpenRouterVideo implements INodeType {
 							{ name: '1:1 (Square)', value: '1:1' },
 							{ name: '4:3 (Classic TV)', value: '4:3' },
 							{ name: '3:4 (Portrait Photo)', value: '3:4' },
+							{ name: '3:2 (Photography Landscape)', value: '3:2' },
+							{ name: '2:3 (Photography Portrait)', value: '2:3' },
 							{ name: '21:9 (Cinematic Ultrawide)', value: '21:9' },
+							{ name: '9:21 (Ultra-Tall)', value: '9:21' },
 						],
 						default: '16:9',
 						description: 'Video aspect ratio (not all models support all ratios)',
@@ -219,11 +239,22 @@ export class OpenRouterVideo implements INodeType {
 						options: [
 							{ name: '480p', value: '480p' },
 							{ name: '720p (HD)', value: '720p' },
+							{ name: '768p', value: '768p' },
 							{ name: '1080p (Full HD)', value: '1080p' },
-							{ name: '4K (Ultra HD)', value: '4k' },
+							{ name: '1K', value: '1K' },
+							{ name: '2K', value: '2K' },
+							{ name: '4K (Ultra HD)', value: '4K' },
 						],
 						default: '720p',
 						description: 'Output video resolution (model-dependent)',
+					},
+					{
+						displayName: 'Explicit Size (WIDTHxHEIGHT)',
+						name: 'size',
+						type: 'string',
+						default: '',
+						placeholder: '1280x720',
+						description: 'Optional exact pixel dimensions in WIDTHxHEIGHT format (interchangeable with resolution + aspect ratio)',
 					},
 					{
 						displayName: 'Duration (Seconds)',
@@ -291,23 +322,120 @@ export class OpenRouterVideo implements INodeType {
 						description:
 							'Whether to wait and poll until the video finishes generating. When false, the node returns the job ID immediately after submission.',
 					},
+					{
+						displayName: 'Webhook Callback URL',
+						name: 'callbackUrl',
+						type: 'string',
+						default: '',
+						placeholder: 'https://your-server.com/webhooks/openrouter-video',
+						description:
+							'Optional HTTPS URL to receive a webhook notification when the video job reaches a terminal state',
+					},
+					{
+						displayName: 'Provider Endpoint',
+						name: 'providerEndpoint',
+						type: 'options',
+						typeOptions: {
+							loadOptionsMethod: 'getProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: '',
+						description: 'Select a specific provider endpoint for this video model, or leave on Default / Auto',
+					},
+					{
+						displayName: 'Provider Endpoint Mode',
+						name: 'providerPinningMode',
+						type: 'options',
+						options: [
+							{
+								name: 'Prefer First (provider.order)',
+								value: 'prefer_order',
+								description: 'Prefer the selected provider first during endpoint selection',
+							},
+							{
+								name: 'Strict Lock Only (provider.only)',
+								value: 'strict_only',
+								description: 'Restrict job submission strictly to the selected provider',
+							},
+						],
+						default: 'prefer_order',
+						description: "How 'providerEndpoint' should be applied by OpenRouter video routing",
+					},
+					{
+						displayName: 'Custom Provider Order',
+						name: 'customProviderOrder',
+						type: 'string',
+						default: '',
+						placeholder: 'minimax, alibaba',
+						description: 'Comma-separated list of provider slugs to prefer in order',
+					},
+					{
+						displayName: 'Only Allow Providers',
+						name: 'customProvidersOnly',
+						type: 'string',
+						default: '',
+						placeholder: 'minimax',
+						description: 'Comma-separated allowlist of provider slugs permitted to serve the video job',
+					},
+					{
+						displayName: 'Ignore Providers',
+						name: 'customProvidersIgnore',
+						type: 'string',
+						default: '',
+						placeholder: 'provider-slug',
+						description: 'Comma-separated list of provider slugs to exclude from video routing',
+					},
+					{
+						displayName: 'Data Collection Policy',
+						name: 'dataCollection',
+						type: 'options',
+						options: [
+							{ name: 'Default (Account Setting)', value: 'default' },
+							{ name: 'Allow', value: 'allow' },
+							{ name: 'Deny (Exclude Training Endpoints)', value: 'deny' },
+						],
+						default: 'default',
+						description: 'Exclude video endpoints that train on user data when set to Deny',
+					},
+					{
+						displayName: 'Session ID',
+						name: 'sessionId',
+						type: 'string',
+						default: '',
+						placeholder: 'video-campaign-1',
+						description: 'Optional identifier (max 256 chars) for grouping related requests in OpenRouter observability',
+					},
+					{
+						displayName: 'End-User ID',
+						name: 'user',
+						type: 'string',
+						default: '',
+						placeholder: 'user-1234',
+						description: 'Optional stable identifier for your end-user forwarded to OpenRouter analytics',
+					},
 				],
 			},
 		],
 	};
 
 	methods = {
+		loadOptions: {
+			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this);
+			},
+		},
 		listSearch: {
 			async searchModels(
 				this: ILoadOptionsFunctions,
 				filter?: string,
 			): Promise<INodeListSearchResult> {
 				try {
-					const credentials = await this.getCredentials('openRouterCommunityApi');
+					const credentials = (await this.getCredentials('openRouterCommunityApi')) as Partial<OpenRouterCredentials>;
+					const baseUrl = normalizeOpenRouterBaseUrl(credentials?.baseUrl);
 
 					const response = await this.helpers.request({
 						method: 'GET',
-						url: `${VIDEO_API_BASE}/models?output_modalities=video`,
+						url: `${baseUrl}/models?output_modalities=video`,
 						headers: {
 							Authorization: `Bearer ${credentials.apiKey}`,
 						},
@@ -341,28 +469,14 @@ export class OpenRouterVideo implements INodeType {
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
 		const returnData: INodeExecutionData[] = [];
-		const credentials = await this.getCredentials<{
-			apiKey: string;
-			siteUrl?: string;
-			appName?: string;
-		}>('openRouterCommunityApi');
-
-		const defaultHeaders = {
-			Authorization: `Bearer ${credentials.apiKey}`,
-			'HTTP-Referer': credentials.siteUrl || 'https://n8n.io',
-			'X-Title': credentials.appName || 'n8n OpenRouter Video Studio',
-			'Content-Type': 'application/json',
-		};
+		const credentials = await this.getCredentials<OpenRouterCredentials>('openRouterCommunityApi');
+		const baseUrl = normalizeOpenRouterBaseUrl(credentials.baseUrl);
+		const apiOrigin = getOriginSafe(baseUrl);
 
 		for (let i = 0; i < items.length; i++) {
 			try {
 				// ─── Resolve model ─────────────────────────────────────────
-				let model = this.getNodeParameter('model', i) as any;
-				if (model && typeof model === 'object' && model.value) {
-					model = model.value;
-				}
-				model = model as string;
-
+				const model = extractModelId(this.getNodeParameter('model', i));
 				const prompt = this.getNodeParameter('prompt', i) as string;
 				const enableImageToVideo = this.getNodeParameter('enableImageToVideo', i, false) as boolean;
 				const videoOptions = (this.getNodeParameter('videoOptions', i, {}) as any) || {};
@@ -374,13 +488,62 @@ export class OpenRouterVideo implements INodeType {
 				};
 
 				// Optional params — only send when user explicitly overrides defaults
-				if (videoOptions.aspectRatio && videoOptions.aspectRatio !== '16:9') body.aspect_ratio = videoOptions.aspectRatio;
-				if (videoOptions.resolution && videoOptions.resolution !== '720p') body.resolution = videoOptions.resolution;
-				if (videoOptions.duration && videoOptions.duration !== 5) body.duration = videoOptions.duration;
-				if (videoOptions.generateAudio === true) body.generate_audio = true;
-				if (videoOptions.seed && videoOptions.seed !== 0) body.seed = videoOptions.seed;
+				if (videoOptions.aspectRatio && videoOptions.aspectRatio !== '16:9') {
+					body.aspect_ratio = videoOptions.aspectRatio;
+				}
+				if (videoOptions.resolution && videoOptions.resolution !== '720p') {
+					const rawRes = String(videoOptions.resolution);
+					body.resolution = rawRes.toLowerCase() === '4k' ? '4K' : rawRes;
+				}
+				if (videoOptions.size && typeof videoOptions.size === 'string' && videoOptions.size.trim()) {
+					body.size = videoOptions.size.trim();
+				}
+				if (videoOptions.duration && videoOptions.duration !== 5) {
+					body.duration = videoOptions.duration;
+				}
+				if (videoOptions.generateAudio === true) {
+					body.generate_audio = true;
+				}
+				if (videoOptions.seed && videoOptions.seed !== 0) {
+					body.seed = videoOptions.seed;
+				}
+				if (videoOptions.callbackUrl && typeof videoOptions.callbackUrl === 'string' && videoOptions.callbackUrl.trim()) {
+					body.callback_url = sanitizeUrl(videoOptions.callbackUrl);
+				}
 
-				// ─── Frame images (Image-to-Video) ─────────────────────────
+				// Video routing supports order / only / ignore / data_collection (no sort, no zdr, no allow_fallbacks)
+				const routing = buildOpenRouterProviderObject(
+					{
+						providerEndpoint: videoOptions.providerEndpoint,
+						providerPinningMode: videoOptions.providerPinningMode,
+						customProviderOrder: videoOptions.customProviderOrder,
+						customProvidersOnly: videoOptions.customProvidersOnly,
+						customProvidersIgnore: videoOptions.customProvidersIgnore,
+						dataCollection: videoOptions.dataCollection,
+					},
+					{
+						supportsSort: false,
+						supportsZdr: false,
+						supportsServiceTier: false,
+						supportsMaxPrice: false,
+					},
+				);
+				if (routing.provider) {
+					delete routing.provider.allow_fallbacks;
+					if (Object.keys(routing.provider).length > 0) {
+						body.provider = routing.provider;
+					}
+				}
+
+				const sessionId = sanitizeSessionId(videoOptions.sessionId, credentials.defaultSessionId);
+				if (sessionId) {
+					body.session_id = sessionId;
+				}
+				if (videoOptions.user && typeof videoOptions.user === 'string' && videoOptions.user.trim()) {
+					body.user = videoOptions.user.trim();
+				}
+
+				// ─── Frame images (frame_images) & Style/Subject References (input_references) ───
 				if (enableImageToVideo) {
 					const frameImagesParam = this.getNodeParameter('frameImages', i, {
 						frames: [],
@@ -389,6 +552,7 @@ export class OpenRouterVideo implements INodeType {
 
 					if (frames.length > 0) {
 						const frameRefs: any[] = [];
+						const inputReferences: any[] = [];
 
 						for (const frame of frames) {
 							let imageData: string | null = null;
@@ -405,12 +569,21 @@ export class OpenRouterVideo implements INodeType {
 								imageUrl = sanitizeUrl(rawUrl);
 							}
 
-							// Only push ref when we have valid image data or URL
-							if (imageData || imageUrl) {
+							const finalUrl = imageData || imageUrl;
+							if (!finalUrl) continue;
+
+							const role = frame.frameRole || 'first';
+							if (role === 'reference') {
+								inputReferences.push({
+									type: 'image_url',
+									image_url: { url: finalUrl },
+								});
+							} else {
+								const frameType = role === 'last' || role === 'last_frame' ? 'last_frame' : 'first_frame';
 								frameRefs.push({
 									type: 'image_url',
-									role: frame.frameRole || 'first',
-									image_url: { url: imageData || imageUrl! },
+									image_url: { url: finalUrl },
+									frame_type: frameType,
 								});
 							}
 						}
@@ -418,14 +591,27 @@ export class OpenRouterVideo implements INodeType {
 						if (frameRefs.length > 0) {
 							body.frame_images = frameRefs;
 						}
+						if (inputReferences.length > 0) {
+							body.input_references = inputReferences;
+						}
 					}
 				}
+
+				const submitHeaders = buildOpenRouterHeaders(credentials, {
+					defaultTitle: 'n8n OpenRouter Video Studio',
+					sessionId,
+					contentTypeJson: true,
+				});
+				const pollHeaders = buildOpenRouterHeaders(credentials, {
+					defaultTitle: 'n8n OpenRouter Video Studio',
+					sessionId,
+				});
 
 				// ─── Submit video generation job ──────────────────────────
 				const submitResponse = await this.helpers.request({
 					method: 'POST',
-					url: `${VIDEO_API_BASE}/videos`,
-					headers: defaultHeaders,
+					url: `${baseUrl}/videos`,
+					headers: submitHeaders,
 					body,
 					json: true,
 				});
@@ -437,14 +623,21 @@ export class OpenRouterVideo implements INodeType {
 					);
 				}
 
+				const rawPollingUrl = typeof submitResponse?.polling_url === 'string' ? submitResponse.polling_url : '';
+				const pollingUrl =
+					rawPollingUrl && apiOrigin && getOriginSafe(rawPollingUrl) === apiOrigin
+						? rawPollingUrl
+						: `${baseUrl}/videos/${jobId}`;
+
 				if (videoOptions.waitForCompletion === false) {
 					returnData.push({
 						json: {
 							jobId,
+							pollingUrl,
 							model,
 							prompt,
-							status: 'submitted',
-							message: `Video generation submitted. You can check the status via GET ${VIDEO_API_BASE}/videos/${jobId}`,
+							status: submitResponse?.status || 'submitted',
+							message: `Video generation submitted. You can check the status via GET ${pollingUrl}`,
 						},
 						pairedItem: { item: i },
 					});
@@ -463,11 +656,12 @@ export class OpenRouterVideo implements INodeType {
 						returnData.push({
 							json: {
 								jobId,
+								pollingUrl,
 								model,
 								prompt,
 								status: 'timeout',
 								videoUrl: '',
-								message: `Video generation timed out after ${videoOptions.pollTimeoutSecs || 300}s. Use the jobId to check status via GET /api/v1/videos/${jobId}`,
+								message: `Video generation timed out after ${videoOptions.pollTimeoutSecs || 300}s. Use the jobId to check status via GET ${pollingUrl}`,
 								pollAttempts: attempts,
 							},
 							pairedItem: { item: i },
@@ -480,12 +674,8 @@ export class OpenRouterVideo implements INodeType {
 
 					const statusResponse = await this.helpers.request({
 						method: 'GET',
-						url: `${VIDEO_API_BASE}/videos/${jobId}`,
-						headers: {
-							Authorization: `Bearer ${credentials.apiKey}`,
-							'HTTP-Referer': credentials.siteUrl || 'https://n8n.io',
-							'X-Title': credentials.appName || 'n8n OpenRouter Video Studio',
-						},
+						url: pollingUrl,
+						headers: pollHeaders,
 						json: true,
 					});
 
@@ -494,12 +684,17 @@ export class OpenRouterVideo implements INodeType {
 					if (status === 'completed' || status === 'succeeded' || status === 'success') {
 						pollResult = statusResponse;
 						break;
-					} else if (status === 'failed' || status === 'error') {
+					} else if (
+						status === 'failed' ||
+						status === 'error' ||
+						status === 'cancelled' ||
+						status === 'expired'
+					) {
 						throw new Error(
-							`Video generation failed. Job ID: ${jobId}. Error: ${statusResponse?.error || JSON.stringify(statusResponse)}`,
+							`Video generation ${status}. Job ID: ${jobId}. Error: ${statusResponse?.error || JSON.stringify(statusResponse)}`,
 						);
 					}
-					// else: 'pending', 'processing', 'queued' → continue polling
+					// else: 'pending', 'in_progress', 'processing', 'queued' → continue polling
 				}
 
 				if (!pollResult) {
@@ -507,13 +702,21 @@ export class OpenRouterVideo implements INodeType {
 					continue;
 				}
 
-				// ─── Extract video URL ─────────────────────────────────────
-				const videoUrl: string =
+				// ─── Extract video URLs (supports OpenRouter v1 unsigned_urls & signed urls) ───
+				const unsignedUrl: string = Array.isArray(pollResult.unsigned_urls)
+					? pollResult.unsigned_urls[0] || ''
+					: '';
+				const signedUrl: string = Array.isArray(pollResult.urls) ? pollResult.urls[0] || '' : '';
+				const legacyUrl: string =
 					pollResult.url ||
 					pollResult.video_url ||
 					pollResult?.data?.[0]?.url ||
 					pollResult?.output?.url ||
 					'';
+
+				const videoUrl: string = signedUrl || unsignedUrl || legacyUrl;
+				const downloadTargetUrl: string =
+					unsignedUrl || signedUrl || legacyUrl || `${baseUrl}/videos/${jobId}/content`;
 
 				// ─── Optionally download video as binary ───────────────────
 				const shouldDownload = videoOptions.downloadVideo !== false;
@@ -521,9 +724,12 @@ export class OpenRouterVideo implements INodeType {
 
 				const jsonResult: any = {
 					jobId,
+					generationId: pollResult.generation_id,
 					model,
 					prompt,
 					videoUrl,
+					unsignedUrls: pollResult.unsigned_urls,
+					signedUrls: pollResult.urls,
 					status: pollResult.status,
 					duration: pollResult.duration || videoOptions.duration,
 					aspectRatio: pollResult.aspect_ratio || videoOptions.aspectRatio,
@@ -534,21 +740,22 @@ export class OpenRouterVideo implements INodeType {
 					usage: pollResult.usage,
 				};
 
-				if (shouldDownload && !videoUrl) {
-					jsonResult.warning =
-						'Video generation completed, but no downloadable video URL was returned by the API.';
-				}
-
-				if (shouldDownload && videoUrl) {
-					const videoBuffer = (await this.helpers.request({
+				if (shouldDownload && downloadTargetUrl) {
+					const downloadReq: any = {
 						method: 'GET',
-						url: videoUrl,
+						url: downloadTargetUrl,
 						encoding: null,
-					})) as Buffer;
+					};
+					// Only send OpenRouter API key to the configured OpenRouter API origin
+					if (apiOrigin && getOriginSafe(downloadTargetUrl) === apiOrigin) {
+						downloadReq.headers = pollHeaders;
+					}
+
+					const videoBuffer = (await this.helpers.request(downloadReq)) as Buffer;
 
 					let ext = 'mp4';
 					try {
-						const urlPath = new URL(videoUrl).pathname;
+						const urlPath = new URL(downloadTargetUrl).pathname;
 						if (urlPath.endsWith('.webm')) ext = 'webm';
 						else if (urlPath.endsWith('.mov')) ext = 'mov';
 					} catch { /* keep default mp4 */ }

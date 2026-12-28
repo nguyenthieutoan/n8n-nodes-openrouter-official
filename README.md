@@ -21,33 +21,33 @@ By integrating OpenRouter deeply into n8n's standard operations and Advanced AI 
 n8n natively requires you to set up separate credentials, billing, and nodes for OpenAI, Anthropic, Google, etc. Furthermore, handling multimodal inputs (like PDFs, audio, video) can be notoriously clunky.
 * **The Solution:** A unified node that connects to **hundreds of models** via a single API key for both text generation and multimodal content analysis.
 * **Unmatched Multimodal Power:** Easily analyze ANY content—from plain text to complex documents (PDFs), images, audio, and video (provided the selected model, like Gemini or Claude, supports it). Seamlessly supports processing all incoming binary files at once (**Include All Binaries**), comma-separated binary properties, or comma-separated lists of **Image URLs** with automatic bracket/quote/whitespace sanitization.
-* **Fine-Tuned Generation:** Full control over generation options including `Temperature`, `Max Tokens`, and `Top P`.
+* **Resilient Multi-Model & Provider Fallbacks:** Configure **Fallback Models** (`models: [primary, ...]`) for automatic cross-model failover, choose between **Prefer First with Failover (`provider.order`)** and **Strict Lock (`provider.only`)**, plus **Sort Partition (`none`)**, **Zero Data Retention (`zdr`)**, **Require Parameters**, and **`ultrafast` / `flex` / `priority` Service Tiers**.
+* **2026 Power Features:** Native **Prompt Caching** (`cache_control` + `1h` TTL), **Exact-Match Response Caching** (`X-OpenRouter-Cache: true` for zero-cost identical hits), **Reasoning Effort** (`none` through `xhigh` / `max`), **JSON Mode**, **Web Search Plugin**, **Response Healing Plugin**, **PDF File Parser** (`pdf-text` / `mistral-ocr`), and **`session_id`** observability.
 
 ### 2. `EmbeddingsOpenRouter` Node (Vector Embeddings)
 n8n's native embedding options are highly restricted (mostly defaulting to OpenAI or a few others).
-* **The Solution:** A massive step forward for RAG setups. This node allows you to use OpenRouter's vast ecosystem to generate vector embeddings. It gives you the freedom to choose the most cost-effective or domain-specific embedding models available on OpenRouter without being locked into OpenAI's ecosystem.
+* **The Solution:** A massive step forward for RAG setups. Generate vector embeddings with any OpenRouter embedding model, complete with **Custom Dimensions**, **Input Type** (`search_query`, `search_document`, `classification`, `clustering`), **Batch Size / Timeout**, and **Provider Routing / Failover / ZDR**.
 
 ### 3. `RerankerOpenRouter` Node (Document Compressor)
 Retrieval alone often yields irrelevant context, leading to hallucinations. Native n8n severely lacks accessible, high-quality Rerankers (often forcing you to use Cohere).
-* **The Solution:** This node brings OpenRouter into the `Document Compressor` layer of n8n. You can now use any advanced reasoning LLM on OpenRouter to **rerank, score, and compress** your retrieved documents before they reach your final Agent. This drastically increases RAG accuracy and reduces token costs for the final generation step.
+* **The Solution:** Brings OpenRouter's unified `/api/v1/rerank` endpoint into the `Document Compressor` layer of n8n across Cohere, VoyageAI, Qwen, and NVIDIA models. Includes **`Top N`** filtering, **Provider Routing & ZDR**, empty-query/empty-document guards, and **Fallback to Original Order on Error** so a transient rerank outage never breaks your RAG pipeline.
 
-### 4. `OpenRouterCacheChatModel` Node (LangChain AI Language Model with Prompt Caching & Provider Pinning)
+### 4. `OpenRouterCacheChatModel` Node (LangChain AI Language Model with Prompt Caching, Fallbacks & Provider Routing)
 Repeatedly sending large system prompts, extensive documentation, or few-shot examples to generative LLMs in n8n AI Agents leads to unnecessary token costs and slow response times. Furthermore, OpenRouter often routes requests across different backend providers (e.g., Google AI Studio vs. Google Vertex), which have different prices and service tiers.
-* **The Solution:** A high-performance Chat Model node for n8n AI Agents and chains featuring **automatic Prompt Caching injection** (`cache_control: { type: "ephemeral" }`) and **advanced Provider Routing & Pinning**.
-* **Smart Breakpoints:** Intelligently tags system messages and previous user conversation turns to trigger cache hits on supported OpenRouter providers (Anthropic, DeepSeek, Google, etc.).
-* **Provider Routing & Pinning:**
-  - **Dynamic Endpoint Selector:** Select specific provider endpoints directly from a dynamic dropdown (e.g., `Google AI Studio (Flex)` [0.15$/M prompt], `Google Vertex (Global)`, etc.) complete with real-time pricing per 1M tokens.
-  - **Strict Pinning (`Allow Fallbacks: false`):** Lock down inference exclusively to your chosen provider/endpoint. If the provider runs out of quota or experiences rate limits, the request fails immediately rather than silently falling back to a more expensive tier or different provider.
-  - **Service Tier Support:** Directly select `Flex` tier for substantial cost savings or `Priority` tier for reduced latency.
-  - **Custom Provider Routing:** Configure `Custom Providers (Only)`, `Custom Provider Order`, `Ignore Providers`, dynamic sorting (`Price`, `Throughput`, `Latency`), and zero-data-retention policy compliance (`Data Collection: Deny`).
+* **The Solution:** A high-performance Chat Model node for n8n AI Agents and chains featuring **automatic Prompt Caching injection** (`cache_control: { type: "ephemeral" }`), **Response Caching** (`X-OpenRouter-Cache: true`), **Model Fallbacks** (`models: [...]`), and **advanced Provider Routing**.
+* **Smart Breakpoints:** Intelligently tags system messages and previous user conversation turns to trigger cache hits on supported OpenRouter providers (Anthropic, DeepSeek, Google, etc.) with sticky **`session_id`** routing.
+* **Provider Routing & Failover:**
+  - **Dynamic Endpoint Selector:** Select specific provider endpoints directly from a live dropdown (auto-reloading when you change models) complete with real-time pricing per 1M tokens, uptime, and `[Degraded]` / `[Implicit-Cache]` badges.
+  - **Prefer First (`provider.order`) vs. Strict Lock (`provider.only`):** Choose whether a selected endpoint acts as a preferred primary with automatic failover or a strict single-provider lock (`Allow Fallbacks: false`).
+  - **Service Tiers & Reasoning:** Supports `Flex`, `Priority`, and `Ultra Fast` tiers, `Reasoning Effort` (`none`–`xhigh`–`max`), `Require Parameters`, `Sort Partition: none`, and `Zero Data Retention (ZDR)`.
 * **Cost & Latency Optimization:** Slashes recurring prompt token costs by up to 90% and dramatically cuts Time-to-First-Token (TTFT) for complex agentic workflows.
 
 ### 5. `OpenRouter Decisions (System One)` Node
 Traditional LLMs are often misused for narrow software decisions (like classification, gatekeeping, or triage), introducing high latency, hallucinations, and fragile JSON parsing.
-* **The Solution:** A dedicated decision node interfacing with OpenRouter's native Decisions router (`/api/alpha/decisions`) and live System One decision models (LiquidAI `liquid/d1`, Together `togethercomputer/tev1-4b-experimental`, Inception `inception/mercury-decide:free`, Upstage `upstage/solar-decide`, Respan `respan/span-01`, TypeSafe `typesafe/jev-1.13`, etc.) discovered dynamically via `https://openrouter.ai/api/v1/models?output_modalities=decisions`.
-* **Deterministic & Typed:** System One models do not output free-form text or reasoning traces. They evaluate application state against typed questions and return mathematical probabilities and confidence scores.
-* **Zero Output Token Cost:** You only pay for input tokens; output decision tokens are **100% FREE**.
-* **Three Mathematical Primitives:**
+* **The Solution:** A dedicated decision node interfacing with OpenRouter's promoted GA Decisions router (`/api/v1/decisions`) and live System One decision models (`typesafe/jev-1.14`, `typesafe/jev-1.13`, `liquid/d1.2`, `cloudflare/clef-flash`, `inception/mercury-decide:free`, `upstage/solar-decide`, etc.) discovered dynamically via `https://openrouter.ai/api/v1/models?output_modalities=decisions`.
+* **Deterministic, Typed & Fail-Closed:** System One models evaluate application state against typed questions (`noul`/`predicate`, `choice`, `score`, and v1 `extract_*` / `box` in JSON mode) and return calibrated probabilities and confidence scores. Refusals automatically fail closed (`decision[key] = null`, `confidence[key] = 0`, `hasRefusal: true`, `isAmbiguous: true`).
+* **Zero Output Token Cost & Provider Routing:** You only pay for input tokens while configuring provider routing (`order`, `only`, `ignore`, `allow_fallbacks`, `zdr`, `data_collection`) and observability (`session_id`, `trace`, `user`).
+* **Three Core Mathematical Primitives:**
   - **`Choice`**: Picks one discrete option from mutually exclusive alternatives with calibrated confidence.
   - **`Noul`**: Evaluates whether a boolean condition holds true (probability 0.0 to 1.0; 0.5 represents maximum ambiguity).
   - **`Score`**: Places input onto an ordered continuous scale (probability-weighted position from 0 to N-1).
@@ -59,28 +59,27 @@ Traditional LLMs are often misused for narrow software decisions (like classific
 ### 6. `OpenRouter Image Generation` Node
 Traditional image generation nodes often lock you into rigid defaults, failing to expose provider-specific capabilities or image editing workflows.
 * **The Solution:** A dedicated image generation node interfacing with OpenRouter's unified Image API (`/api/v1/images`), dynamically discovering all live image models (FLUX, Recraft, SDXL, GPT Image, ByteDance Seedream, etc.).
-* **Full Parameter Control:**
+* **Full Parameter & Routing Control:**
   - **Aspect Ratio & Resolution:** Pick from standard aspect ratios (`1:1`, `16:9`, `9:16`, `4:3`, `3:2`, `21:9`, `auto`) and normalized tiers (`512`, `768`, `1K`, `1.5K`, `2K`, `4K`) or explicit pixel dimensions.
   - **Transparent Backgrounds:** Native `background: transparent` support for generating icons, logos, and stickers without backgrounds.
-  - **Image-to-Image / Style Reference:** Pass reference images via n8n binary properties or public image URLs to guide style, edit, or transform images.
-  - **Format & Compression:** Output as PNG, JPEG, WebP, or SVG with customizable compression levels.
-  - **Deterministic Seeds & Multi-image:** Generate multiple variations (`n` up to 10) and pin seeds for reproducibility.
+  - **Image-to-Image / Style Reference:** Pass reference images via n8n binary properties or comma/newline-separated public image URLs to guide style, edit, or transform images.
+  - **Format, Compression & Provider Failover:** Output as PNG, JPEG, WebP, or SVG with customizable compression, seeds, multi-image (`n`), and provider routing (`order`, `only`, `ignore`, `allow_fallbacks`, `sort`, `zdr`, `session_id`).
 
 ### 7. `OpenRouter Audio Studio` Node
 A full-spectrum speech engine interfacing with OpenRouter's Speech (`/api/v1/audio/speech`) and Transcriptions (`/api/v1/audio/transcriptions`) APIs.
 * **Text to Speech (TTS):**
-  - **Voice Cloning & Design:** Stateless zero-shot voice cloning using reference audio clips (`input_references`) and optional transcripts.
-  - **Customizable Output:** Choose format (`mp3`, `wav`, `pcm`), speeds from `0.25` to `4.0`, and custom voice identifiers.
+  - **Voice Cloning & Design:** Stateless zero-shot voice cloning using binary or URL reference audio clips (`input_references`) and optional transcripts.
+  - **Flexible Voice & Delivery:** Leave `Voice` blank for models with provider defaults or that disallow `voice` (e.g., `qwen/qwen-audio-3.1-tts-next`), pass free-text **Delivery Instructions**, and choose from `mp3`, `wav`, `pcm`, `opus`, or `flac` at speeds from `0.25` to `4.0`.
+  - **Provider Routing & ZDR:** Full control over `order`, `only`, `ignore`, `allow_fallbacks`, `zdr`, `data_collection`, and `session_id`.
 * **Speech to Text (STT / Transcriptions):**
-  - **Speaker Diarization:** Identify and tag distinct speakers (`Speaker 1`, `Speaker 2`) in interviews and conference calls.
-  - **Word-Level Timestamps:** Generate fine-grained timestamps per word or sentence for automatic video captions and subtitles.
-  - **Domain Keyterms:** Provide custom vocabulary, company names, or medical/technical terms to bias speech recognition.
+  - **Speaker Diarization & Timestamps:** Identify distinct speakers (`Speaker 1`, `Speaker 2`) and generate word/segment timestamps.
+  - **Context Prompting & Domain Keyterms:** Pass free-text **Context Prompts** (`prompt`) and custom vocabulary lists (`keyterms`) to maximize recognition accuracy, plus provider routing and ZDR.
   - **Dual Source:** Accepts incoming binary audio files or direct remote audio URLs.
 
 ### 8. `OpenRouter Video Studio` Node
-A dedicated generative video studio interfacing with OpenRouter's Video models (Wan, Veo, Kling, Hailuo, Seedance, and more).
-* **Text-to-Video & Image-to-Video:** Generate high-definition motion videos from detailed text prompts or guide starting frames with reference images.
-* **Fine Parameter Tuning:** Full control over resolution, duration, aspect ratios, camera movement instructions, and audio soundtrack generation.
+A dedicated generative video studio interfacing with OpenRouter's Video API (`/api/v1/videos`) across Wan, Veo, Kling, Hailuo, Seedance, and more.
+* **Text-to-Video, Image-to-Video & Reference-to-Video:** Automatically maps First/Last frames to `frame_images` (`frame_type: "first_frame" | "last_frame"`) and Style/Subject references to `input_references`.
+* **Full Spec Compliance:** Supports resolutions up to `4K` (`480p`, `720p`, `768p`, `1080p`, `1K`, `2K`, `4K`), explicit `WIDTHxHEIGHT` size, aspect ratios (`16:9` through `9:21`), audio generation, webhook `callback_url`, provider routing (`order`, `only`, `ignore`, `data_collection`), authenticated `unsigned_urls` downloads, and clean terminal handling for `completed`, `failed`, `cancelled`, and `expired` states.
 
 ---
 
@@ -97,8 +96,10 @@ n8n-nodes-openrouter-official
 1. Get your API Key from the [OpenRouter Console](https://openrouter.ai/keys).
 2. In n8n, set up a new **OpenRouter API** credential:
    * **API Key**: Enter your OpenRouter API key.
-   * **Site URL (Optional)**: Your application's URL for OpenRouter rankings.
-   * **Site Name (Optional)**: Your application's name.
+   * **Base URL (Optional)**: Defaults to `https://openrouter.ai/api/v1`. Change to `https://eu.openrouter.ai/api/v1` or `https://us.openrouter.ai/api/v1` for In-Region Routing.
+   * **Site URL (Optional)**: Your application's URL for OpenRouter rankings (`HTTP-Referer`).
+   * **Site Name (Optional)**: Your application's name (`X-Title` / `X-OpenRouter-Title`).
+   * **Default Session ID (Optional)**: Default `x-session-id` for sticky prompt caching and request grouping.
 
 *(Bonus: You can use the built-in **Test Connection** button in n8n to instantly verify your API key!)*
 

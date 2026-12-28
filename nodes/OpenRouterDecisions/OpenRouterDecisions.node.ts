@@ -8,6 +8,15 @@ import {
 	INodeTypeDescription,
 	NodeOperationError,
 } from 'n8n-workflow';
+import {
+	buildOpenRouterHeaders,
+	buildOpenRouterProviderObject,
+	loadOpenRouterModelEndpoints,
+	normalizeOpenRouterBaseUrl,
+	sanitizeSessionId,
+	type OpenRouterCredentials,
+	type OpenRouterProviderOptionsInput,
+} from '../shared/openRouterHelpers';
 
 export class OpenRouterDecisions implements INodeType {
 	description: INodeTypeDescription = {
@@ -422,12 +431,93 @@ export class OpenRouterDecisions implements INodeType {
 						description: 'Whether OpenRouter may automatically route to fallback providers if the primary provider encounters an outage or rate limit',
 					},
 					{
+						displayName: 'Provider Endpoint',
+						name: 'providerEndpoint',
+						type: 'options',
+						typeOptions: {
+							loadOptionsMethod: 'getProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: '',
+						description: 'Select a specific provider endpoint for this decision model. Leave on Default / Auto for automatic routing.',
+					},
+					{
+						displayName: 'Provider Endpoint Mode',
+						name: 'providerPinningMode',
+						type: 'options',
+						options: [
+							{
+								name: 'Prefer First with Failover (provider.order)',
+								value: 'prefer_order',
+								description: 'Try the selected provider first and automatically fail over if unavailable',
+							},
+							{
+								name: 'Strict Lock Only (provider.only)',
+								value: 'strict_only',
+								description: 'Restrict execution strictly to the selected provider without falling back',
+							},
+						],
+						default: 'prefer_order',
+						description: "How 'providerEndpoint' should be enforced by OpenRouter routing",
+					},
+					{
+						displayName: 'Custom Provider Order',
+						name: 'customProviderOrder',
+						type: 'string',
+						default: '',
+						placeholder: 'typesafe, liquid',
+						description: 'Comma-separated list of provider slugs to try in priority order',
+					},
+					{
+						displayName: 'Only Allow Providers',
+						name: 'customProvidersOnly',
+						type: 'string',
+						default: '',
+						placeholder: 'typesafe',
+						description: 'Comma-separated allowlist of provider slugs permitted to serve requests',
+					},
+					{
+						displayName: 'Ignore Providers',
+						name: 'customProvidersIgnore',
+						type: 'string',
+						default: '',
+						placeholder: 'provider-slug',
+						description: 'Comma-separated list of provider slugs to exclude from routing',
+					},
+					{
+						displayName: 'Data Collection Policy',
+						name: 'dataCollection',
+						type: 'options',
+						options: [
+							{ name: 'Default (Account Setting)', value: 'default' },
+							{ name: 'Allow', value: 'allow' },
+							{ name: 'Deny (No Training / Logging)', value: 'deny' },
+						],
+						default: 'default',
+						description: 'Control whether providers that retain or train on user data may serve requests',
+					},
+					{
+						displayName: 'Zero Data Retention (ZDR)',
+						name: 'zdr',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to restrict routing strictly to Zero Data Retention (ZDR) endpoints',
+					},
+					{
 						displayName: 'Session ID',
 						name: 'sessionId',
 						type: 'string',
 						default: '',
 						placeholder: 'e.g. user-session-1234',
 						description: 'A unique identifier for grouping related requests in OpenRouter Broadcast and private logs (max 256 chars)',
+					},
+					{
+						displayName: 'End-User ID',
+						name: 'user',
+						type: 'string',
+						default: '',
+						placeholder: 'e.g. user-1234',
+						description: 'Stable identifier for your end-user forwarded to OpenRouter Broadcast and analytics',
 					},
 					{
 						displayName: 'Trace ID',
@@ -467,13 +557,18 @@ export class OpenRouterDecisions implements INodeType {
 	};
 
 	methods = {
+		loadOptions: {
+			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this);
+			},
+		},
 		listSearch: {
 			async searchModels(this: ILoadOptionsFunctions, filter?: string): Promise<INodeListSearchResult> {
 				let models: any[] = [];
 				try {
-					let credentials: { apiKey?: string } | undefined;
+					let credentials: Partial<OpenRouterCredentials> | undefined;
 					try {
-						credentials = await this.getCredentials('openRouterCommunityApi');
+						credentials = (await this.getCredentials('openRouterCommunityApi')) as Partial<OpenRouterCredentials>;
 					} catch (_) {}
 
 					const headers: Record<string, string> = {};
@@ -481,9 +576,10 @@ export class OpenRouterDecisions implements INodeType {
 						headers.Authorization = `Bearer ${credentials.apiKey}`;
 					}
 
+					const baseUrl = normalizeOpenRouterBaseUrl(credentials?.baseUrl);
 					const response = await this.helpers.request({
 						method: 'GET',
-						url: 'https://openrouter.ai/api/v1/models?output_modalities=decisions',
+						url: `${baseUrl}/models?output_modalities=decisions`,
 						headers,
 						json: true,
 					});
@@ -495,6 +591,11 @@ export class OpenRouterDecisions implements INodeType {
 					// Fallback to known pinned decision models if network or API request fails
 					models = [
 						{
+							id: 'typesafe/jev-1.14',
+							name: 'TypeSafe: Jev 1.14',
+							description: 'Latest production System One decision model from TypeSafe',
+						},
+						{
 							id: 'typesafe/jev-1.13',
 							name: 'TypeSafe: Jev 1.13',
 							description: 'Deterministic release, recommended for production decision workflows',
@@ -505,9 +606,19 @@ export class OpenRouterDecisions implements INodeType {
 							description: 'Automatically resolves to the latest dated Jev release snapshot',
 						},
 						{
+							id: 'liquid/d1.2',
+							name: 'LiquidAI: D1.2',
+							description: 'Latest Liquid AI structured decision model served as a System One endpoint',
+						},
+						{
 							id: 'liquid/d1',
 							name: 'LiquidAI: D1',
 							description: "Liquid AI's structured decision model served as a System One endpoint",
+						},
+						{
+							id: 'cloudflare/clef-flash',
+							name: 'Cloudflare: Clef Flash',
+							description: 'Fast structured decision and classification model on Cloudflare',
 						},
 						{
 							id: 'togethercomputer/tev1-4b-experimental',
@@ -595,7 +706,8 @@ export class OpenRouterDecisions implements INodeType {
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
 		const returnData: INodeExecutionData[] = [];
-		const credentials = await this.getCredentials<{ apiKey: string; siteUrl?: string; appName?: string }>('openRouterCommunityApi');
+		const credentials = await this.getCredentials<OpenRouterCredentials>('openRouterCommunityApi');
+		const baseUrl = normalizeOpenRouterBaseUrl(credentials.baseUrl);
 
 		for (let i = 0; i < items.length; i++) {
 			try {
@@ -793,12 +905,12 @@ export class OpenRouterDecisions implements INodeType {
 				}
 
 				// 4. Resolve Options & Request Payload
-				const options = this.getNodeParameter('options', i, {}) as {
+				const options = this.getNodeParameter('options', i, {}) as OpenRouterProviderOptionsInput & {
 					simplify?: boolean;
 					flagAmbiguity?: boolean;
 					ambiguityThreshold?: number;
-					allowFallbacks?: boolean;
 					sessionId?: string;
+					user?: string;
 					traceId?: string;
 					traceName?: string;
 					siteUrl?: string;
@@ -811,14 +923,22 @@ export class OpenRouterDecisions implements INodeType {
 					questions,
 				};
 
-				// Only send allow_fallbacks when explicitly false (strict pinning).
-				// Default true is OpenRouter's own behavior — no need to send it.
-				if (options.allowFallbacks === false) {
-					payload.provider = { allow_fallbacks: false };
+				const routing = buildOpenRouterProviderObject(options, {
+					supportsSort: false,
+					supportsServiceTier: false,
+					supportsMaxPrice: false,
+				});
+				if (routing.provider) {
+					payload.provider = routing.provider;
 				}
 
-				if (options.sessionId) {
-					payload.session_id = options.sessionId;
+				const sessionId = sanitizeSessionId(options.sessionId, credentials.defaultSessionId);
+				if (sessionId) {
+					payload.session_id = sessionId;
+				}
+
+				if (options.user && options.user.trim()) {
+					payload.user = options.user.trim();
 				}
 
 				if (options.traceId || options.traceName) {
@@ -828,21 +948,18 @@ export class OpenRouterDecisions implements INodeType {
 				}
 
 				// 5. Construct Headers
-				const headers: Record<string, string> = {
-					'Authorization': `Bearer ${credentials.apiKey}`,
-					'Content-Type': 'application/json',
-					'HTTP-Referer': options.siteUrl || credentials.siteUrl || 'https://n8n.io',
-					'X-Title': options.siteTitle || credentials.appName || 'n8n Decisions Workflow',
-				};
+				const headers = buildOpenRouterHeaders(credentials, {
+					defaultTitle: 'n8n Decisions Workflow',
+					siteUrlOverride: options.siteUrl,
+					siteTitleOverride: options.siteTitle,
+					sessionId,
+					contentTypeJson: true,
+				});
 
-				if (options.sessionId) {
-					headers['x-session-id'] = options.sessionId;
-				}
-
-				// 6. Execute HTTP Request to OpenRouter Decisions API
+				// 6. Execute HTTP Request to OpenRouter Decisions v1 API
 				let response = await this.helpers.request({
 					method: 'POST',
-					url: 'https://openrouter.ai/api/alpha/decisions',
+					url: `${baseUrl}/decisions`,
 					headers,
 					body: payload,
 					json: true,
@@ -875,24 +992,39 @@ export class OpenRouterDecisions implements INodeType {
 					const decisions: Record<string, any> = {};
 					const confidences: Record<string, number> = {};
 					const verdicts: Record<string, boolean> = {};
+					const refusals: Record<string, string> = {};
 					let isAmbiguous = false;
 					const ambiguityReasons: string[] = [];
 
 					for (const [key, answer] of Object.entries<any>(answers)) {
 						if (!answer) continue;
 
-						if (answer.type === 'noul') {
-							decisions[key] = answer.noul;
-							verdicts[key] = answer.noul >= 0.5;
-							// Confidence of a binary probability is its decisive distance from 0.5 (scaled 0.0 to 1.0)
-							const noulConfidence = Number((Math.abs(answer.noul - 0.5) * 2).toFixed(4));
-							confidences[key] = noulConfidence;
+						if (answer.type === 'refusal') {
+							// Fail closed on refusals: null decision, 0 confidence, mark ambiguous and refused
+							decisions[key] = null;
+							confidences[key] = 0;
+							const reason =
+								(typeof answer.reason === 'string' && answer.reason) ||
+								(typeof answer.message === 'string' && answer.message) ||
+								'Model refused to evaluate this question';
+							refusals[key] = reason;
+							isAmbiguous = true;
+							ambiguityReasons.push(`Question '${key}' was refused by the model: ${reason}`);
+						} else if (answer.type === 'noul' || answer.type === 'predicate') {
+							const prob = typeof answer.noul === 'number' ? answer.noul : answer.predicate;
+							decisions[key] = prob;
+							if (typeof prob === 'number') {
+								verdicts[key] = prob >= 0.5;
+								// Confidence of a binary probability is its decisive distance from 0.5 (scaled 0.0 to 1.0)
+								const noulConfidence = Number((Math.abs(prob - 0.5) * 2).toFixed(4));
+								confidences[key] = noulConfidence;
 
-							if (noulConfidence < threshold) {
-								isAmbiguous = true;
-								ambiguityReasons.push(
-									`Question '${key}' confidence (${noulConfidence.toFixed(2)}) is below threshold (${threshold}) with probability ${answer.noul}`,
-								);
+								if (noulConfidence < threshold) {
+									isAmbiguous = true;
+									ambiguityReasons.push(
+										`Question '${key}' confidence (${noulConfidence.toFixed(2)}) is below threshold (${threshold}) with probability ${prob}`,
+									);
+								}
 							}
 						} else if (answer.type === 'choice') {
 							decisions[key] = answer.choice;
@@ -916,6 +1048,20 @@ export class OpenRouterDecisions implements INodeType {
 									);
 								}
 							}
+						} else if (answer.type === 'box') {
+							decisions[key] = answer.boxes ?? answer.box ?? null;
+						} else if ('value' in answer) {
+							// Supports Decisions v1 extract_* and multi_extract_* answers
+							decisions[key] = answer.value;
+							if (typeof answer.confidence === 'number') {
+								confidences[key] = answer.confidence;
+								if (answer.confidence < threshold) {
+									isAmbiguous = true;
+									ambiguityReasons.push(
+										`Question '${key}' confidence (${answer.confidence}) is below threshold (${threshold})`,
+									);
+								}
+							}
 						}
 					}
 
@@ -925,6 +1071,10 @@ export class OpenRouterDecisions implements INodeType {
 					}
 					if (Object.keys(confidences).length > 0) {
 						outputJson.confidence = confidences;
+					}
+					if (Object.keys(refusals).length > 0) {
+						outputJson.hasRefusal = true;
+						outputJson.refusals = refusals;
 					}
 
 					if (flagAmbiguity) {

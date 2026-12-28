@@ -3,10 +3,20 @@ import {
 	ILoadOptionsFunctions,
 	INodeExecutionData,
 	INodeListSearchResult,
+	INodePropertyOptions,
 	INodeType,
 	INodeTypeDescription,
 	NodeApiError,
 } from 'n8n-workflow';
+import {
+	buildOpenRouterHeaders,
+	buildOpenRouterProviderObject,
+	extractModelId,
+	loadOpenRouterModelEndpoints,
+	normalizeOpenRouterBaseUrl,
+	sanitizeSessionId,
+	type OpenRouterCredentials,
+} from '../shared/openRouterHelpers';
 
 function sanitizeUrl(rawUrl: string): string {
 	return rawUrl
@@ -297,19 +307,136 @@ export class OpenRouterImage implements INodeType {
 						default: true,
 						description: 'Whether to return a simplified version of the response instead of the raw data',
 					},
+					{
+						displayName: 'Provider Endpoint',
+						name: 'providerEndpoint',
+						type: 'options',
+						typeOptions: {
+							loadOptionsMethod: 'getProviders',
+							loadOptionsDependsOn: ['model.value', 'model'],
+						},
+						default: '',
+						description:
+							'Select a specific provider endpoint for this image model. Leave on Default / Auto for automatic routing and failover.',
+					},
+					{
+						displayName: 'Provider Endpoint Mode',
+						name: 'providerPinningMode',
+						type: 'options',
+						options: [
+							{
+								name: 'Prefer First with Failover (provider.order)',
+								value: 'prefer_order',
+								description: 'Try the selected provider first and automatically fail over if unavailable',
+							},
+							{
+								name: 'Strict Lock Only (provider.only)',
+								value: 'strict_only',
+								description: 'Restrict execution strictly to the selected provider without falling back',
+							},
+						],
+						default: 'prefer_order',
+						description: "How 'providerEndpoint' should be enforced by OpenRouter routing",
+					},
+					{
+						displayName: 'Allow Provider Fallbacks',
+						name: 'allowFallbacks',
+						type: 'boolean',
+						default: true,
+						description:
+							'Whether to allow OpenRouter to automatically fall back to backup providers if the preferred provider fails',
+					},
+					{
+						displayName: 'Custom Provider Order',
+						name: 'customProviderOrder',
+						type: 'string',
+						default: '',
+						placeholder: 'bytedance, black-forest-labs',
+						description: 'Comma-separated list of provider slugs to try in priority order',
+					},
+					{
+						displayName: 'Only Allow Providers',
+						name: 'customProvidersOnly',
+						type: 'string',
+						default: '',
+						placeholder: 'bytedance',
+						description: 'Comma-separated allowlist of provider slugs permitted to serve requests',
+					},
+					{
+						displayName: 'Ignore Providers',
+						name: 'customProvidersIgnore',
+						type: 'string',
+						default: '',
+						placeholder: 'provider-slug',
+						description: 'Comma-separated list of provider slugs to exclude from routing',
+					},
+					{
+						displayName: 'Provider Sort Strategy',
+						name: 'providerSort',
+						type: 'options',
+						options: [
+							{ name: 'Default (OpenRouter Auto)', value: 'default' },
+							{ name: 'Lowest Price', value: 'price' },
+							{ name: 'Highest Throughput', value: 'throughput' },
+							{ name: 'Lowest Latency', value: 'latency' },
+						],
+						default: 'default',
+						description: 'Prioritize providers by price, throughput, or latency',
+					},
+					{
+						displayName: 'Data Collection Policy',
+						name: 'dataCollection',
+						type: 'options',
+						options: [
+							{ name: 'Default (Account Setting)', value: 'default' },
+							{ name: 'Allow', value: 'allow' },
+							{ name: 'Deny (No Training / Logging)', value: 'deny' },
+						],
+						default: 'default',
+						description: 'Control whether providers that retain or train on user data may serve requests',
+					},
+					{
+						displayName: 'Zero Data Retention (ZDR)',
+						name: 'zdr',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to restrict routing strictly to Zero Data Retention (ZDR) endpoints',
+					},
+					{
+						displayName: 'Session ID',
+						name: 'sessionId',
+						type: 'string',
+						default: '',
+						placeholder: 'campaign-assets-session-1',
+						description: 'Optional identifier (max 256 chars) for grouping related requests in OpenRouter observability',
+					},
+					{
+						displayName: 'End-User ID',
+						name: 'user',
+						type: 'string',
+						default: '',
+						placeholder: 'user-1234',
+						description: 'Optional stable identifier for your end-user forwarded to OpenRouter analytics',
+					},
 				],
 			},
 		],
 	};
 
 	methods = {
+		loadOptions: {
+			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
+				return loadOpenRouterModelEndpoints(this);
+			},
+		},
 		listSearch: {
 			async searchModels(this: ILoadOptionsFunctions, filter?: string): Promise<INodeListSearchResult> {
 				try {
-					const credentials = await this.getCredentials('openRouterCommunityApi');
+					const credentials = (await this.getCredentials('openRouterCommunityApi')) as Partial<OpenRouterCredentials>;
+					const baseUrl = normalizeOpenRouterBaseUrl(credentials?.baseUrl);
 					const response = await this.helpers.request({
 						method: 'GET',
-						url: 'https://openrouter.ai/api/v1/models?output_modalities=image',
+						url: `${baseUrl}/models?output_modalities=image`,
 						headers: {
 							Authorization: `Bearer ${credentials.apiKey}`,
 						},
@@ -340,25 +467,12 @@ export class OpenRouterImage implements INodeType {
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
 		const returnData: INodeExecutionData[] = [];
-		const credentials = await this.getCredentials<{ apiKey: string; siteUrl?: string; appName?: string }>(
-			'openRouterCommunityApi',
-		);
-
-		const defaultHeaders = {
-			Authorization: `Bearer ${credentials.apiKey}`,
-			'HTTP-Referer': credentials.siteUrl || 'https://n8n.io',
-			'X-Title': credentials.appName || 'n8n OpenRouter Image Node',
-			'Content-Type': 'application/json',
-		};
+		const credentials = await this.getCredentials<OpenRouterCredentials>('openRouterCommunityApi');
+		const baseUrl = normalizeOpenRouterBaseUrl(credentials.baseUrl);
 
 		for (let i = 0; i < items.length; i++) {
 			try {
-				let model = this.getNodeParameter('model', i) as any;
-				if (model && typeof model === 'object' && model.value) {
-					model = model.value;
-				}
-				model = model as string;
-
+				const model = extractModelId(this.getNodeParameter('model', i));
 				const prompt = this.getNodeParameter('prompt', i) as string;
 				const mode = this.getNodeParameter('mode', i, 'textToImage') as string;
 				const options = (this.getNodeParameter('options', i, {}) as any) || {};
@@ -396,7 +510,7 @@ export class OpenRouterImage implements INodeType {
 					if (referenceSource === 'urls' || referenceSource === 'both') {
 						const rawUrls = this.getNodeParameter('referenceUrls', i, '') as string;
 						const urlList = rawUrls
-							.split(',')
+							.split(/[,\r\n]+/)
 							.map((u) => sanitizeUrl(u))
 							.filter(Boolean);
 
@@ -445,11 +559,33 @@ export class OpenRouterImage implements INodeType {
 					body.output_compression = options.outputCompression;
 				}
 
+				const routing = buildOpenRouterProviderObject(options, {
+					supportsServiceTier: false,
+					supportsMaxPrice: false,
+				});
+				if (routing.provider) {
+					body.provider = routing.provider;
+				}
+
+				const sessionId = sanitizeSessionId(options.sessionId, credentials.defaultSessionId);
+				if (sessionId) {
+					body.session_id = sessionId;
+				}
+				if (options.user && typeof options.user === 'string' && options.user.trim()) {
+					body.user = options.user.trim();
+				}
+
+				const requestHeaders = buildOpenRouterHeaders(credentials, {
+					defaultTitle: 'n8n OpenRouter Image Node',
+					sessionId,
+					contentTypeJson: true,
+				});
+
 				// Execute request to OpenRouter Image API
 				const response = await this.helpers.request({
 					method: 'POST',
-					url: 'https://openrouter.ai/api/v1/images',
-					headers: defaultHeaders,
+					url: `${baseUrl}/images`,
+					headers: requestHeaders,
 					body,
 					json: true,
 				});

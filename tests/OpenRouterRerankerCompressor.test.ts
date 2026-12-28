@@ -53,14 +53,93 @@ describe('OpenRouterRerankerAdapter', () => {
 	});
 
 	it('should handle empty search result (Empty Search)', async () => {
-		(global.fetch as jest.Mock).mockResolvedValue({
-			ok: true,
-			json: async () => ({ results: [] }),
-		});
-
 		const adapter = new OpenRouterRerankerAdapter('mock-key', 'mock-model', 'https://mock.com', 'Mock App');
 		const result = await adapter.compressDocuments([], 'query');
 		expect(result).toEqual([]);
+		expect(global.fetch).not.toHaveBeenCalled();
+	});
+
+	it('should guard empty query and respect topN without calling API', async () => {
+		const adapter = new OpenRouterRerankerAdapter('mock-key', 'mock-model', 'https://mock.com', 'Mock App', {
+			topN: 1,
+		});
+		const docs = [
+			new Document({ pageContent: 'first' }),
+			new Document({ pageContent: 'second' }),
+		];
+
+		const result = await adapter.compressDocuments(docs, '   ');
+		expect(result).toHaveLength(1);
+		expect(result[0].pageContent).toBe('first');
+		expect(global.fetch).not.toHaveBeenCalled();
+	});
+
+	it('should send top_n, provider routing, session_id, user, and custom baseUrl', async () => {
+		(global.fetch as jest.Mock).mockResolvedValue({
+			ok: true,
+			json: async () => ({
+				results: [{ index: 1, relevance_score: 0.95 }],
+			}),
+		});
+
+		const adapter = new OpenRouterRerankerAdapter('mock-key', 'cohere/rerank-v3.5', 'https://mock.com', 'Mock App', {
+			baseUrl: 'https://eu.openrouter.ai/api/v1/',
+			topN: 1,
+			provider: { order: ['cohere'], zdr: true },
+			sessionId: 'rag-session-7',
+			user: 'end-user-1',
+		});
+
+		const docs = [
+			new Document({ pageContent: 'irrelevant' }),
+			new Document({ pageContent: 'relevant' }),
+		];
+		const result = await adapter.compressDocuments(docs, 'relevant query');
+
+		expect(result).toHaveLength(1);
+		expect(result[0].pageContent).toBe('relevant');
+		expect(global.fetch).toHaveBeenCalledWith(
+			'https://eu.openrouter.ai/api/v1/rerank',
+			expect.objectContaining({
+				method: 'POST',
+				headers: expect.objectContaining({
+					'X-OpenRouter-Title': 'Mock App',
+					'x-session-id': 'rag-session-7',
+				}),
+				body: JSON.stringify({
+					model: 'cohere/rerank-v3.5',
+					query: 'relevant query',
+					documents: ['irrelevant', 'relevant'],
+					top_n: 1,
+					provider: { order: ['cohere'], zdr: true },
+					session_id: 'rag-session-7',
+					user: 'end-user-1',
+				}),
+			}),
+		);
+	});
+
+	it('should fall back to original document order when fallbackOnError is true and API fails', async () => {
+		(global.fetch as jest.Mock).mockResolvedValue({
+			ok: false,
+			status: 502,
+			text: async () => 'Bad Gateway',
+		});
+
+		const adapter = new OpenRouterRerankerAdapter('mock-key', 'cohere/rerank-v3.5', 'https://mock.com', 'Mock App', {
+			topN: 2,
+			fallbackOnError: true,
+		});
+		const docs = [
+			new Document({ pageContent: 'doc-1' }),
+			new Document({ pageContent: 'doc-2' }),
+			new Document({ pageContent: 'doc-3' }),
+		];
+
+		const result = await adapter.compressDocuments(docs, 'find doc');
+		expect(result).toHaveLength(2);
+		expect(result[0].pageContent).toBe('doc-1');
+		expect(result[1].pageContent).toBe('doc-2');
 	});
 });
 

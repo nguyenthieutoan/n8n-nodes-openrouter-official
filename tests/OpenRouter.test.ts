@@ -652,5 +652,104 @@ describe('OpenRouter Node', () => {
 			expect(result[1].value).toBe('google-ai-studio/flex');
 			expect(result[1].name).toContain('Google AI Studio (Flex)');
 		});
+
+		it('should configure loadOptionsDependsOn correctly for model and providerEndpoint', () => {
+			const modelProp = node.description.properties.find((p) => p.name === 'model');
+			expect(modelProp?.typeOptions?.loadOptionsDependsOn).toContain('operation');
+
+			const optionsProp = node.description.properties.find((p) => p.name === 'options') as any;
+			const providerEp = optionsProp?.options?.find((o: any) => o.name === 'providerEndpoint');
+			expect(providerEp?.typeOptions?.loadOptionsDependsOn).toEqual(['model.value', 'model']);
+		});
+
+		it('should use provider.order by default for providerEndpoint so fallbacks work, and provider.only when strict_only', () => {
+			const preferOrder = buildProviderRouting({
+				providerEndpoint: 'google-ai-studio/flex',
+				providerPinningMode: 'prefer_order',
+				allowFallbacks: true,
+			});
+			expect(preferOrder.provider).toEqual({
+				order: ['google-ai-studio/flex'],
+			});
+
+			const strictOnly = buildProviderRouting({
+				providerEndpoint: 'google-ai-studio/flex',
+				providerPinningMode: 'strict_only',
+			});
+			expect(strictOnly.provider).toEqual({
+				only: ['google-ai-studio/flex'],
+			});
+		});
+
+		it('should support fallback models, response caching, reasoning, plugins, sort partition, ZDR, and custom baseUrl', async () => {
+			const mockExecuteFunctions = createMockExecuteFunctions();
+			mockExecuteFunctions.getCredentials.mockResolvedValue({
+				apiKey: 'mock-key',
+				baseUrl: 'https://eu.openrouter.ai/api/v1/',
+				siteUrl: 'https://app.test',
+				appName: 'TestApp',
+				defaultSessionId: 'cred-session',
+			});
+
+			mockExecuteFunctions.getNodeParameter.mockImplementation((paramName: string) => {
+				if (paramName === 'operation') return 'message';
+				if (paramName === 'prompt') return 'Summarize this';
+				if (paramName === 'model') return { mode: 'list', value: 'anthropic/claude-sonnet-4' };
+				if (paramName === 'systemPrompt') return 'You are concise';
+				if (paramName === 'options') {
+					return {
+						fallbackModels: 'openai/gpt-4o, google/gemini-2.5-flash',
+						providerSort: 'price',
+						sortPartition: 'none',
+						zdr: true,
+						serviceTier: 'ultrafast',
+						reasoningEffort: 'xhigh',
+						enableResponseCache: true,
+						enableWebSearch: true,
+						enableResponseHealing: true,
+						pdfEngine: 'mistral-ocr',
+						sessionId: 'workflow-sess-42',
+						user: 'user-99',
+						responseFormat: 'json_object',
+					};
+				}
+				return undefined;
+			});
+
+			(mockExecuteFunctions.helpers.request as jest.Mock).mockResolvedValue({
+				choices: [{ message: { content: '{"ok":true}' } }],
+			});
+
+			await node.execute.call(mockExecuteFunctions);
+
+			expect(mockExecuteFunctions.helpers.request).toHaveBeenCalledWith(
+				expect.objectContaining({
+					url: 'https://eu.openrouter.ai/api/v1/chat/completions',
+					headers: expect.objectContaining({
+						'X-OpenRouter-Cache': 'true',
+						'x-session-id': 'workflow-sess-42',
+						'X-OpenRouter-Title': 'TestApp',
+					}),
+					body: expect.objectContaining({
+						model: 'anthropic/claude-sonnet-4',
+						models: ['anthropic/claude-sonnet-4', 'openai/gpt-4o', 'google/gemini-2.5-flash'],
+						reasoning: { effort: 'xhigh' },
+						response_format: { type: 'json_object' },
+						service_tier: 'ultrafast',
+						session_id: 'workflow-sess-42',
+						user: 'user-99',
+						provider: expect.objectContaining({
+							sort: { by: 'price', partition: 'none' },
+							zdr: true,
+						}),
+						plugins: [
+							{ id: 'web' },
+							{ id: 'response-healing' },
+							{ id: 'file-parser', pdf: { engine: 'mistral-ocr' } },
+						],
+					}),
+				}),
+			);
+		});
 	});
 });

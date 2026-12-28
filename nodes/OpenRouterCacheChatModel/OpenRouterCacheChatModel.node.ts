@@ -1,5 +1,4 @@
 import type { ChatOpenAI as ChatOpenAIType, ClientOptions } from '@langchain/openai';
-import * as path from 'path';
 import {
 	NodeConnectionTypes,
 	type ILoadOptionsFunctions,
@@ -9,6 +8,17 @@ import {
 	type ISupplyDataFunctions,
 	type SupplyData,
 } from 'n8n-workflow';
+import {
+	buildFallbackModelsList,
+	extractModelId,
+	getAiUtilities as resolveAiUtilities,
+	loadOpenRouterModelEndpoints,
+	normalizeOpenRouterBaseUrl,
+	parseCsvOrNewlineList,
+	requireN8nDependency as resolveN8nDependency,
+	sanitizeSessionId,
+	type OpenRouterCredentials,
+} from '../shared/openRouterHelpers';
 
 interface CacheConfig {
 	enabled: boolean;
@@ -18,13 +28,22 @@ interface CacheConfig {
 
 export interface ProviderRoutingConfig {
 	endpoint?: string;
+	pinning_mode?: 'prefer_order' | 'strict_only';
 	only?: string[];
 	order?: string[];
 	ignore?: string[];
 	allow_fallbacks?: boolean;
+	require_parameters?: boolean;
 	service_tier?: string;
 	sort?: string;
+	sort_partition?: 'model' | 'none';
 	data_collection?: 'allow' | 'deny';
+	zdr?: boolean;
+	models?: string[];
+	reasoning_effort?: string;
+	session_id?: string;
+	user?: string;
+	enable_response_cache?: boolean;
 }
 
 interface ContentBlock {
@@ -117,13 +136,7 @@ export function injectProviderRouting(
 			: {};
 
 	const onlyList: string[] = Array.isArray(provider.only) ? [...(provider.only as string[])] : [];
-
-	if (routing.endpoint && routing.endpoint.trim()) {
-		const ep = routing.endpoint.trim();
-		if (!onlyList.includes(ep)) {
-			onlyList.push(ep);
-		}
-	}
+	const orderList: string[] = Array.isArray(provider.order) ? [...(provider.order as string[])] : [];
 
 	if (Array.isArray(routing.only)) {
 		for (const o of routing.only) {
@@ -134,12 +147,35 @@ export function injectProviderRouting(
 		}
 	}
 
+	if (Array.isArray(routing.order)) {
+		for (const o of routing.order) {
+			const clean = typeof o === 'string' ? o.trim() : '';
+			if (clean && !orderList.includes(clean)) {
+				orderList.push(clean);
+			}
+		}
+	}
+
+	if (routing.endpoint && routing.endpoint.trim()) {
+		const ep = routing.endpoint.trim();
+		const useStrictOnly =
+			routing.pinning_mode === 'strict_only' ||
+			(routing.pinning_mode === undefined &&
+				(routing.allow_fallbacks === false || onlyList.length > 0));
+
+		if (useStrictOnly) {
+			if (!onlyList.includes(ep)) onlyList.unshift(ep);
+		} else {
+			if (!orderList.includes(ep)) orderList.unshift(ep);
+		}
+	}
+
 	if (onlyList.length > 0) {
 		provider.only = onlyList;
 	}
 
-	if (Array.isArray(routing.order) && routing.order.length > 0) {
-		provider.order = routing.order;
+	if (orderList.length > 0) {
+		provider.order = orderList;
 	}
 
 	if (Array.isArray(routing.ignore) && routing.ignore.length > 0) {
@@ -150,12 +186,24 @@ export function injectProviderRouting(
 		provider.allow_fallbacks = routing.allow_fallbacks;
 	}
 
+	if (routing.require_parameters === true) {
+		provider.require_parameters = true;
+	}
+
 	if (routing.sort && routing.sort !== 'default') {
-		provider.sort = routing.sort;
+		if (routing.sort_partition === 'none') {
+			provider.sort = { by: routing.sort, partition: 'none' };
+		} else {
+			provider.sort = routing.sort;
+		}
 	}
 
 	if (routing.data_collection && (routing.data_collection === 'allow' || routing.data_collection === 'deny')) {
 		provider.data_collection = routing.data_collection;
+	}
+
+	if (routing.zdr === true) {
+		provider.zdr = true;
 	}
 
 	if (Object.keys(provider).length > 0) {
@@ -164,6 +212,22 @@ export function injectProviderRouting(
 
 	if (routing.service_tier && routing.service_tier !== 'auto') {
 		body.service_tier = routing.service_tier;
+	}
+
+	if (Array.isArray(routing.models) && routing.models.length > 0) {
+		body.models = routing.models;
+	}
+
+	if (routing.reasoning_effort && routing.reasoning_effort !== 'default') {
+		body.reasoning = { effort: routing.reasoning_effort };
+	}
+
+	if (routing.session_id && routing.session_id.trim()) {
+		body.session_id = routing.session_id.trim().slice(0, 256);
+	}
+
+	if (routing.user && routing.user.trim()) {
+		body.user = routing.user.trim();
 	}
 
 	return body;
@@ -198,6 +262,24 @@ export function createCachingOpenRouterFetch(
 	return async (input, init) => {
 		let modifiedInit = init;
 
+		const extraHeaders: Record<string, string> = {};
+		if (routingConfig?.session_id && routingConfig.session_id.trim()) {
+			extraHeaders['x-session-id'] = routingConfig.session_id.trim().slice(0, 256);
+		}
+		if (routingConfig?.enable_response_cache === true) {
+			extraHeaders['X-OpenRouter-Cache'] = 'true';
+		}
+
+		const hasExtraHeaders = Object.keys(extraHeaders).length > 0;
+		const mergedHeaders = hasExtraHeaders ? new Headers(init?.headers) : undefined;
+		if (mergedHeaders) {
+			for (const [hk, hv] of Object.entries(extraHeaders)) {
+				if (!mergedHeaders.has(hk)) {
+					mergedHeaders.set(hk, hv);
+				}
+			}
+		}
+
 		if (init?.body && typeof init.body === 'string') {
 			try {
 				let body = JSON.parse(init.body) as ChatRequestBody;
@@ -207,10 +289,18 @@ export function createCachingOpenRouterFetch(
 				if (routingConfig) {
 					body = injectProviderRouting(body, routingConfig);
 				}
-				modifiedInit = { ...init, body: JSON.stringify(body) };
+				modifiedInit = {
+					...init,
+					...(mergedHeaders ? { headers: mergedHeaders } : {}),
+					body: JSON.stringify(body),
+				};
 			} catch {
-				// Parse failed — pass through unchanged
+				if (mergedHeaders) {
+					modifiedInit = { ...init, headers: mergedHeaders };
+				}
 			}
+		} else if (mergedHeaders) {
+			modifiedInit = { ...init, headers: mergedHeaders };
 		}
 
 		const response = await baseFetch(input, modifiedInit);
@@ -409,11 +499,8 @@ export class OpenRouterCacheChatModel implements INodeType {
 						name: 'maxTokens',
 						default: -1,
 						description:
-							'The maximum number of tokens to generate in the completion. Most models have a context length of 2048 tokens (except for the newest models, which support 32,768).',
+							'The maximum number of tokens to generate in the completion (-1 lets the provider decide)',
 						type: 'number',
-						typeOptions: {
-							maxValue: 32768,
-						},
 					},
 					{
 						displayName: 'Response Format',
@@ -477,16 +564,85 @@ export class OpenRouterCacheChatModel implements INodeType {
 						type: 'number',
 					},
 					{
+						displayName: 'Reasoning Effort',
+						name: 'reasoningEffort',
+						type: 'options',
+						default: 'default',
+						description: 'Control reasoning effort for supported reasoning models',
+						options: [
+							{ name: 'Default (Model Default)', value: 'default' },
+							{ name: 'None', value: 'none' },
+							{ name: 'Minimal', value: 'minimal' },
+							{ name: 'Low', value: 'low' },
+							{ name: 'Medium', value: 'medium' },
+							{ name: 'High', value: 'high' },
+							{ name: 'Extra High (xhigh)', value: 'xhigh' },
+							{ name: 'Max', value: 'max' },
+						],
+					},
+					{
+						displayName: 'Fallback Models',
+						name: 'fallbackModels',
+						type: 'string',
+						default: '',
+						placeholder: 'google/gemini-3-flash, openai/gpt-5-mini',
+						description:
+							'Comma- or newline-separated backup models tried automatically by OpenRouter if the primary model fails',
+					},
+					{
 						displayName: 'Provider / Endpoint',
 						name: 'providerEndpoint',
 						type: 'options',
 						typeOptions: {
 							loadOptionsMethod: 'getProviders',
-							loadOptionsDependsOn: ['model'],
+							loadOptionsDependsOn: ['model.value', 'model'],
 						},
 						default: '',
 						description:
-							'Route requests to a specific provider endpoint for this model. <a href="https://openrouter.ai/docs/features/provider-routing">Learn more</a>.',
+							'Route requests to a specific provider endpoint for this model. <a href="https://openrouter.ai/docs/guides/routing/provider-selection">Learn more</a>.',
+					},
+					{
+						displayName: 'Provider Selection Behavior',
+						name: 'providerPinningMode',
+						type: 'options',
+						default: 'prefer_order',
+						description: 'Whether the selected provider is preferred with failover or strictly locked',
+						options: [
+							{
+								name: 'Prefer First (Soft Order + Failover)',
+								value: 'prefer_order',
+								description: 'Puts the provider first in provider.order and allows failover if unavailable',
+							},
+							{
+								name: 'Lock Strictly (Hard Only - No Failover Outside)',
+								value: 'strict_only',
+								description: 'Puts the provider in provider.only so requests never route outside it',
+							},
+						],
+					},
+					{
+						displayName: 'Custom Provider Order',
+						name: 'customProviderOrder',
+						type: 'string',
+						default: '',
+						placeholder: 'anthropic, google-vertex, amazon-bedrock',
+						description: 'Comma- or newline-separated provider slugs to try in priority order (soft preference)',
+					},
+					{
+						displayName: 'Restrict Providers (Only)',
+						name: 'customProvidersOnly',
+						type: 'string',
+						default: '',
+						placeholder: 'anthropic, amazon-bedrock',
+						description: 'Comma- or newline-separated allowlist of provider slugs. Never routes outside this list.',
+					},
+					{
+						displayName: 'Ignore Providers',
+						name: 'customProvidersIgnore',
+						type: 'string',
+						default: '',
+						placeholder: 'deepinfra, together',
+						description: 'Comma- or newline-separated provider slugs to exclude from routing',
 					},
 					{
 						displayName: 'Allow Fallbacks',
@@ -497,12 +653,20 @@ export class OpenRouterCacheChatModel implements INodeType {
 							'Whether to allow fallback to other providers if the selected provider is unavailable or rate-limited. Set to false to pin strictly.',
 					},
 					{
+						displayName: 'Require Parameters',
+						name: 'requireParameters',
+						type: 'boolean',
+						default: false,
+						description:
+							'Whether to route only to providers that support all parameters included in the request',
+					},
+					{
 						displayName: 'Service Tier',
 						name: 'serviceTier',
 						type: 'options',
 						default: 'auto',
 						description:
-							'Select an inference service tier. Flex tier offers significant cost savings.',
+							'Select an inference service tier. Flex tier offers significant cost savings; Ultrafast prioritizes lowest-latency endpoints.',
 						options: [
 							{
 								name: 'Auto (Default)',
@@ -520,6 +684,12 @@ export class OpenRouterCacheChatModel implements INodeType {
 								value: 'priority',
 								description:
 									'Route to priority endpoints for higher throughput and reduced queueing',
+							},
+							{
+								name: 'Ultrafast',
+								value: 'ultrafast',
+								description:
+									'Prefer ultrafast endpoints and fall back to priority, then default endpoints',
 							},
 						],
 					},
@@ -553,6 +723,32 @@ export class OpenRouterCacheChatModel implements INodeType {
 						],
 					},
 					{
+						displayName: 'Sort Partition (With Fallback Models)',
+						name: 'sortPartition',
+						type: 'options',
+						default: 'model',
+						description: 'How endpoints are grouped when sorting across multiple fallback models',
+						options: [
+							{
+								name: 'By Model (Try Primary First)',
+								value: 'model',
+								description: 'Try all endpoints of the primary model before backup models',
+							},
+							{
+								name: 'None (Sort Globally Across All Models)',
+								value: 'none',
+								description: 'Sort all endpoints across primary and fallback models together',
+							},
+						],
+					},
+					{
+						displayName: 'Zero Data Retention (ZDR)',
+						name: 'zdr',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to restrict routing strictly to OpenRouter Zero Data Retention (ZDR) endpoints',
+					},
+					{
 						displayName: 'Data Collection Policy',
 						name: 'dataCollection',
 						type: 'options',
@@ -565,9 +761,9 @@ export class OpenRouterCacheChatModel implements INodeType {
 								description: 'Allow according to OpenRouter account settings',
 							},
 							{
-								name: 'Deny (Zero Data Retention)',
+								name: 'Deny (No Training / Retention)',
 								value: 'deny',
-								description: 'Only route to providers with zero data retention policies',
+								description: 'Only route to providers with zero data collection policies',
 							},
 							{
 								name: 'Allow',
@@ -575,6 +771,31 @@ export class OpenRouterCacheChatModel implements INodeType {
 								description: 'Allow providers regardless of retention policy',
 							},
 						],
+					},
+					{
+						displayName: 'Enable Response Caching',
+						name: 'enableResponseCache',
+						type: 'boolean',
+						default: false,
+						description:
+							'Whether to send X-OpenRouter-Cache: true for exact-match response caching with zero billing on cache hits',
+					},
+					{
+						displayName: 'Session ID (Sticky Cache & Logs)',
+						name: 'sessionId',
+						type: 'string',
+						default: '',
+						placeholder: '={{ $json.sessionId }}',
+						description:
+							'Stable session ID (max 256 chars) for immediate sticky prompt caching and cross-modality log grouping',
+					},
+					{
+						displayName: 'End-User ID',
+						name: 'user',
+						type: 'string',
+						default: '',
+						placeholder: '={{ $json.userId }}',
+						description: 'End-user identifier for OpenRouter usage attribution',
 					},
 				],
 			},
@@ -584,157 +805,46 @@ export class OpenRouterCacheChatModel implements INodeType {
 	methods = {
 		loadOptions: {
 			async getProviders(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				const credentials = (await this.getCredentials('openRouterCommunityApi')) as {
-					apiKey: string;
-					siteUrl?: string;
-					appName?: string;
-				};
-
-				let model = '';
-				try {
-					model = this.getNodeParameter('model', 0) as string;
-				} catch {
-					try {
-						model = this.getCurrentNodeParameter('model') as string;
-					} catch {}
-				}
-
-				if (typeof model === 'object' && model !== null && 'value' in model) {
-					model = (model as { value: string }).value;
-				}
-				model = String(model || '').trim();
-
-				if (!model) {
-					return [
-						{
-							name: 'Default / Auto (Select a model above first)',
-							value: '',
-							description: 'OpenRouter will route requests automatically',
-						},
-					];
-				}
-
-				const cleanModel = model.startsWith('~') ? model.substring(1) : model;
-				const url = `https://openrouter.ai/api/v1/models/${cleanModel}/endpoints`;
-
-				try {
-					const headers: Record<string, string> = {
-						'HTTP-Referer': credentials?.siteUrl || 'https://n8n.io',
-						'X-Title': credentials?.appName || 'n8n OpenRouter Node',
-					};
-					if (credentials?.apiKey) {
-						headers.Authorization = `Bearer ${credentials.apiKey}`;
-					}
-
-					const response = await this.helpers.request({
-						method: 'GET',
-						url,
-						headers,
-						json: true,
-					});
-
-					const endpoints = response?.data?.endpoints || [];
-					if (!Array.isArray(endpoints) || endpoints.length === 0) {
-						return [
-							{
-								name: 'Default / Auto (OpenRouter automatic routing)',
-								value: '',
-								description:
-									'OpenRouter routes automatically to the best provider for this model',
-							},
-						];
-					}
-
-					const options: INodePropertyOptions[] = [
-						{
-							name: 'Default / Auto (OpenRouter automatic routing)',
-							value: '',
-							description: 'Allow OpenRouter to select the best provider automatically',
-						},
-					];
-
-					for (const ep of endpoints) {
-						const tag = ep.tag || '';
-						if (!tag) continue;
-						const providerName = ep.provider_name || 'Unknown Provider';
-						const quant =
-							ep.quantization && ep.quantization !== 'unknown' ? ` [${ep.quantization}]` : '';
-
-						const promptPerM = ep.pricing?.prompt
-							? (parseFloat(ep.pricing.prompt) * 1_000_000).toFixed(2)
-							: '';
-						const compPerM = ep.pricing?.completion
-							? (parseFloat(ep.pricing.completion) * 1_000_000).toFixed(2)
-							: '';
-						const pricingStr =
-							promptPerM && compPerM ? ` ($${promptPerM} / $${compPerM} per 1M tokens)` : '';
-
-						let label = `${providerName}: ${tag}${quant}${pricingStr}`;
-						if (tag.includes('/flex') && !label.includes('Flex')) {
-							label = `${providerName} (Flex): ${tag}${quant}${pricingStr}`;
-						} else if (tag.includes('/priority') && !label.includes('Priority')) {
-							label = `${providerName} (Priority): ${tag}${quant}${pricingStr}`;
-						}
-
-						const uptime =
-							ep.uptime_last_1d !== null && ep.uptime_last_1d !== undefined
-								? ` | 24h Uptime: ${Number(ep.uptime_last_1d).toFixed(1)}%`
-								: '';
-						const contextLen = ep.context_length
-							? ` | Context: ${ep.context_length.toLocaleString()}`
-							: '';
-
-						options.push({
-							name: label,
-							value: tag,
-							description: `Provider: ${providerName} | Tag: ${tag}${contextLen}${uptime}`,
-						});
-					}
-
-					return options;
-				} catch (error) {
-					return [
-						{
-							name: 'Default / Auto (OpenRouter automatic routing)',
-							value: '',
-							description: 'OpenRouter will route requests automatically',
-						},
-					];
-				}
+				return loadOpenRouterModelEndpoints(this);
 			},
 		},
 	};
 
 	async supplyData(this: ISupplyDataFunctions, itemIndex: number): Promise<SupplyData> {
-		const credentials = (await this.getCredentials('openRouterCommunityApi')) as {
-			apiKey: string;
-			siteUrl?: string;
-			appName?: string;
-		};
+		const credentials = (await this.getCredentials('openRouterCommunityApi')) as OpenRouterCredentials;
+		const baseUrl = normalizeOpenRouterBaseUrl(credentials.baseUrl);
+		const modelName = extractModelId(this.getNodeParameter('model', itemIndex));
 
-		const modelName = this.getNodeParameter('model', itemIndex) as string;
-
-		const options = this.getNodeParameter('options', itemIndex, {}) as {
+		const options = (this.getNodeParameter('options', itemIndex, {}) as {
 			enablePromptCaching?: boolean;
 			cacheTtl?: 'default' | '1h';
 			cacheBreakpoints?: 'system' | 'system_and_last_user';
 			frequencyPenalty?: number;
 			maxTokens?: number;
-			maxRetries: number;
-			timeout: number;
+			maxRetries?: number;
+			timeout?: number;
 			presencePenalty?: number;
 			temperature?: number;
 			topP?: number;
 			responseFormat?: 'text' | 'json_object';
+			reasoningEffort?: string;
+			fallbackModels?: string;
 			providerEndpoint?: string;
+			providerPinningMode?: 'prefer_order' | 'strict_only';
 			allowFallbacks?: boolean;
+			requireParameters?: boolean;
 			serviceTier?: string;
 			customProvidersOnly?: string;
 			customProviderOrder?: string;
 			customProvidersIgnore?: string;
 			providerSort?: string;
+			sortPartition?: 'model' | 'none';
+			zdr?: boolean;
 			dataCollection?: 'allow' | 'deny' | 'default';
-		};
+			enableResponseCache?: boolean;
+			sessionId?: string;
+			user?: string;
+		}) || {};
 
 		const cacheConfig: CacheConfig = {
 			enabled: options.enablePromptCaching !== false,
@@ -746,22 +856,23 @@ export class OpenRouterCacheChatModel implements INodeType {
 		if (options.providerEndpoint && options.providerEndpoint.trim()) {
 			routingConfig.endpoint = options.providerEndpoint.trim();
 		}
-		if (options.customProvidersOnly) {
-			const only = options.customProvidersOnly.split(',').map((s) => s.trim()).filter(Boolean);
-			if (only.length > 0) routingConfig.only = only;
+		if (options.providerPinningMode) {
+			routingConfig.pinning_mode = options.providerPinningMode;
 		}
-		if (options.customProviderOrder) {
-			const order = options.customProviderOrder.split(',').map((s) => s.trim()).filter(Boolean);
-			if (order.length > 0) routingConfig.order = order;
-		}
-		if (options.customProvidersIgnore) {
-			const ignore = options.customProvidersIgnore.split(',').map((s) => s.trim()).filter(Boolean);
-			if (ignore.length > 0) routingConfig.ignore = ignore;
-		}
-		// Only inject allow_fallbacks when explicitly set to false (strict pinning).
-		// Default true is OpenRouter's own default — no need to send it.
+		const only = parseCsvOrNewlineList(options.customProvidersOnly);
+		if (only.length > 0) routingConfig.only = only;
+
+		const order = parseCsvOrNewlineList(options.customProviderOrder);
+		if (order.length > 0) routingConfig.order = order;
+
+		const ignore = parseCsvOrNewlineList(options.customProvidersIgnore);
+		if (ignore.length > 0) routingConfig.ignore = ignore;
+
 		if (options.allowFallbacks === false) {
 			routingConfig.allow_fallbacks = false;
+		}
+		if (options.requireParameters === true) {
+			routingConfig.require_parameters = true;
 		}
 		if (options.serviceTier && options.serviceTier !== 'auto') {
 			routingConfig.service_tier = options.serviceTier;
@@ -769,40 +880,67 @@ export class OpenRouterCacheChatModel implements INodeType {
 		if (options.providerSort && options.providerSort !== 'default') {
 			routingConfig.sort = options.providerSort;
 		}
+		if (options.sortPartition === 'none') {
+			routingConfig.sort_partition = 'none';
+		}
+		if (options.zdr === true) {
+			routingConfig.zdr = true;
+		}
 		if (options.dataCollection && options.dataCollection !== 'default') {
 			routingConfig.data_collection = options.dataCollection as 'allow' | 'deny';
 		}
 
-		// Only pass routingConfig to fetch when it has at least one key.
-		// The fetch interceptor (createCachingOpenRouterFetch) is the single source of truth
-		// for injecting provider routing — do NOT also put it in modelKwargs to avoid double-inject.
+		const fallbackModels = buildFallbackModelsList(modelName, options.fallbackModels);
+		if (fallbackModels) {
+			routingConfig.models = fallbackModels;
+		}
+		if (options.reasoningEffort && options.reasoningEffort !== 'default') {
+			routingConfig.reasoning_effort = options.reasoningEffort;
+		}
+		const sessionId = sanitizeSessionId(options.sessionId, credentials.defaultSessionId);
+		if (sessionId) {
+			routingConfig.session_id = sessionId;
+		}
+		if (options.user && options.user.trim()) {
+			routingConfig.user = options.user.trim();
+		}
+		if (options.enableResponseCache === true) {
+			routingConfig.enable_response_cache = true;
+		}
+
 		const activeRoutingConfig: ProviderRoutingConfig | undefined =
 			Object.keys(routingConfig).length > 0 ? routingConfig : undefined;
 
 		const modelKwargs: Record<string, unknown> = {};
-		if (options.responseFormat) {
+		if (options.responseFormat && options.responseFormat !== 'text') {
 			modelKwargs.response_format = { type: options.responseFormat };
 		}
 
-		const timeout = options.timeout;
+		const appTitle = credentials.appName || 'n8n OpenRouter Node';
 		const configuration: ClientOptions = {
-			baseURL: 'https://openrouter.ai/api/v1',
+			baseURL: baseUrl,
 			defaultHeaders: {
 				'HTTP-Referer': credentials.siteUrl || 'https://n8n.io',
-				'X-Title': credentials.appName || 'n8n OpenRouter Node',
+				'X-Title': appTitle,
+				'X-OpenRouter-Title': appTitle,
 			},
 			fetch: createCachingOpenRouterFetch(globalThis.fetch, cacheConfig, activeRoutingConfig) as any,
 		};
 
-		const modelConfig: any = {
+		const modelConfig: Record<string, any> = {
 			apiKey: credentials.apiKey,
 			model: modelName,
-			...options,
-			timeout,
 			maxRetries: options.maxRetries ?? 2,
 			configuration,
-			modelKwargs: Object.keys(modelKwargs).length > 0 ? modelKwargs : undefined,
 		};
+
+		if (options.temperature !== undefined) modelConfig.temperature = options.temperature;
+		if (options.maxTokens !== undefined && options.maxTokens !== -1) modelConfig.maxTokens = options.maxTokens;
+		if (options.topP !== undefined) modelConfig.topP = options.topP;
+		if (options.frequencyPenalty !== undefined) modelConfig.frequencyPenalty = options.frequencyPenalty;
+		if (options.presencePenalty !== undefined) modelConfig.presencePenalty = options.presencePenalty;
+		if (options.timeout !== undefined) modelConfig.timeout = options.timeout;
+		if (Object.keys(modelKwargs).length > 0) modelConfig.modelKwargs = modelKwargs;
 
 		const aiUtilities = getAiUtilities();
 		if (aiUtilities && aiUtilities.N8nLlmTracing) {
@@ -819,121 +957,9 @@ export class OpenRouterCacheChatModel implements INodeType {
 }
 
 export function requireN8nDependency(dependencyName: string): any {
-	// 1. Try standard require first
-	try {
-		return require(dependencyName);
-	} catch (_) {}
-
-	const tryRequire = (targetPath: string) => {
-		try {
-			return require(targetPath);
-		} catch (_) {
-			return null;
-		}
-	};
-
-	// 2. Collect candidate base directories
-	const candidateDirs: string[] = [];
-
-	// Climb up from __dirname
-	let currentDir = __dirname;
-	while (currentDir) {
-		candidateDirs.push(currentDir);
-		const parent = path.dirname(currentDir);
-		if (parent === currentDir) break;
-		currentDir = parent;
-	}
-
-	// Climb up from process.cwd()
-	try {
-		if (process.cwd()) {
-			let cwdDir = process.cwd();
-			while (cwdDir) {
-				candidateDirs.push(cwdDir);
-				const parent = path.dirname(cwdDir);
-				if (parent === cwdDir) break;
-				cwdDir = parent;
-			}
-		}
-	} catch (_) {}
-
-	// Climb up from require.main.filename
-	if (require.main && require.main.filename) {
-		try {
-			let mainDir = path.dirname(require.main.filename);
-			while (mainDir) {
-				candidateDirs.push(mainDir);
-				const parent = path.dirname(mainDir);
-				if (parent === mainDir) break;
-				mainDir = parent;
-			}
-		} catch (_) {}
-	}
-
-	// Standard Docker / Global n8n paths
-	const globalPaths = [
-		'/home/node',
-		'/data',
-		'/usr/local/lib/node_modules/n8n',
-		'/usr/local/lib/node_modules',
-		'/usr/lib/node_modules',
-		'/opt/n8n',
-	];
-	for (const gp of globalPaths) {
-		candidateDirs.push(gp);
-	}
-
-	// 3. Try resolving relative to known n8n packages
-	const n8nPackages = [
-		'@n8n/n8n-nodes-langchain',
-		'n8n-nodes-base',
-		'n8n-workflow',
-		'n8n',
-	];
-	for (const pkg of n8nPackages) {
-		try {
-			const pkgPath = require.resolve(pkg);
-			let dir = path.dirname(pkgPath);
-			while (dir) {
-				candidateDirs.push(dir);
-				const parent = path.dirname(dir);
-				if (parent === dir) break;
-				dir = parent;
-			}
-		} catch (_) {}
-	}
-
-	const uniqueDirs = [...new Set(candidateDirs)];
-
-	// 4. Try require.resolve with search starting paths
-	for (const sDir of uniqueDirs) {
-		try {
-			const resolved = require.resolve(dependencyName, { paths: [sDir] });
-			const res = tryRequire(resolved);
-			if (res) return res;
-		} catch (_) {}
-	}
-
-	// 5. Direct path checks in candidates
-	for (const dir of uniqueDirs) {
-		let res = tryRequire(path.join(dir, 'node_modules', dependencyName));
-		if (res) return res;
-
-		res = tryRequire(path.join(dir, 'node_modules', '@n8n', 'n8n-nodes-langchain', 'node_modules', dependencyName));
-		if (res) return res;
-
-		res = tryRequire(path.join(dir, dependencyName));
-		if (res) return res;
-	}
-
-	throw new Error(`Could not resolve ${dependencyName} from n8n's runtime`);
+	return resolveN8nDependency(dependencyName);
 }
 
 export function getAiUtilities(): any {
-	try {
-		const dep = ['@n8n', 'ai-utilities'].join('/');
-		return requireN8nDependency(dep);
-	} catch (e) {
-		return null;
-	}
+	return resolveAiUtilities(false);
 }

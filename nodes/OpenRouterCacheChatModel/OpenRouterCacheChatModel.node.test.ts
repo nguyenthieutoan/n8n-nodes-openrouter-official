@@ -501,6 +501,70 @@ describe('injectProviderRouting', () => {
 		expect(result.provider).toBeUndefined();
 		expect(result.service_tier).toBeUndefined();
 	});
+
+	it('should place endpoint in provider.order when pinning_mode is prefer_order and support fallback models, sort partition, ZDR, and reasoning', () => {
+		const body = { model: 'anthropic/claude-sonnet-4', messages: [] };
+		const result = injectProviderRouting(body, {
+			endpoint: 'anthropic',
+			pinning_mode: 'prefer_order',
+			allow_fallbacks: true,
+			require_parameters: true,
+			sort: 'throughput',
+			sort_partition: 'none',
+			zdr: true,
+			service_tier: 'ultrafast',
+			models: ['anthropic/claude-sonnet-4', 'openai/gpt-4o'],
+			reasoning_effort: 'xhigh',
+			session_id: 'chat-session-1',
+			user: 'end-user-7',
+		});
+
+		expect(result.provider).toEqual({
+			order: ['anthropic'],
+			allow_fallbacks: true,
+			require_parameters: true,
+			sort: { by: 'throughput', partition: 'none' },
+			zdr: true,
+		});
+		expect(result.service_tier).toBe('ultrafast');
+		expect(result.models).toEqual(['anthropic/claude-sonnet-4', 'openai/gpt-4o']);
+		expect(result.reasoning).toEqual({ effort: 'xhigh' });
+		expect(result.session_id).toBe('chat-session-1');
+		expect(result.user).toBe('end-user-7');
+	});
+
+	it('should inject X-OpenRouter-Cache and x-session-id headers via createCachingOpenRouterFetch', async () => {
+		let capturedHeaders: Headers | undefined;
+		const mockFetch = jest.fn(async (_input: any, init: any) => {
+			capturedHeaders = new Headers(init?.headers);
+			return jsonResponse({ choices: [{ message: { content: 'Cached!' } }] });
+		}) as unknown as typeof globalThis.fetch;
+
+		const wrappedFetch = createCachingOpenRouterFetch(
+			mockFetch,
+			{ enabled: false, ttl: 'default', breakpoints: 'system' },
+			{ enable_response_cache: true, session_id: 'sess-99' },
+		);
+
+		await wrappedFetch('https://openrouter.ai/api/v1/chat/completions', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ model: 'openai/gpt-4o', messages: [{ role: 'user', content: 'Hi' }] }),
+		});
+
+		expect(capturedHeaders?.get('x-openrouter-cache')).toBe('true');
+		expect(capturedHeaders?.get('x-session-id')).toBe('sess-99');
+	});
+
+	it('should declare model.value in providerEndpoint loadOptionsDependsOn and remove 32768 maxTokens cap', () => {
+		const node = new OpenRouterCacheChatModel();
+		const optionsProp = node.description.properties.find((p) => p.name === 'options') as any;
+		const providerEp = optionsProp?.options?.find((o: any) => o.name === 'providerEndpoint');
+		expect(providerEp?.typeOptions?.loadOptionsDependsOn).toEqual(['model.value', 'model']);
+
+		const maxTokensProp = optionsProp?.options?.find((o: any) => o.name === 'maxTokens');
+		expect(maxTokensProp?.typeOptions?.maxValue).toBeUndefined();
+	});
 });
 
 describe('OpenRouterCacheChatModel loadOptions.getProviders', () => {
